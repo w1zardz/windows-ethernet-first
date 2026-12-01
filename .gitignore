@@ -1,6 +1,9 @@
 *.log
 *.dpapi
 *.reg
+*.dll
+*.sha256
+cache/
 status.json
 original-metrics.json
 private-backups/

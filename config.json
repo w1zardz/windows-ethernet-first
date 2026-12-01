@@ -1,3 +1,4 @@
 {
-  "adapterOverrides": {}
+  "adapterOverrides": {},
+  "notifyOnMobileConnect": false
 }
