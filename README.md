@@ -57,7 +57,8 @@ Ethernet First мгновенно удерживает приоритет за �
 {
   "adapterOverrides": {},
   "notifyOnMobileConnect": false,
-  "autoFixAdapterPowerSaving": true
+  "autoFixAdapterPowerSaving": true,
+  "autoProtectDhcpLease": true
 }
 ```
 
@@ -70,13 +71,21 @@ Ethernet First мгновенно удерживает приоритет за �
 - `probeIPv4` / `probeIPv6`: пользовательские массивы публичных IP с открытым `TCP/443`.
 - `autoFixAdapterPowerSaving` (по умолчанию `true`): самовосстановление настроек Realtek 2.5GbE (RTL8125).
   Если обновление драйвера (Windows Update, утилиты производителя) снова включило
-  `EEE`, `Advanced EEE`, `Green Ethernet`, `Gigabit Lite`, `Power Saving Mode`, ARP/NS offload
-  или разрешило Windows отключать питание карты, Ethernet First вернёт их в «Выкл» и покажет уведомление.
-  Меняются только значения в реестре драйвера этой карты (исходные сохраняются в
-  `C:\ProgramData\EthernetFirst\original-adapter-power.json` и возвращаются при удалении);
-  адаптер **никогда** не перезапускается, поэтому связь не рвётся, а настройки полностью
-  применяются при следующей перезагрузке. Фильтр Realtek Dragon (`nt_rtf64`) только
+  `EEE`, `Advanced EEE`, `Green Ethernet`, `Gigabit Lite`, `Power Saving Mode`, ARP/NS offload,
+  сбросило `PnPCapabilities` или оставило активным S0-сон NetAdapterCx (`WDF\IdleInWorkingState = 1`),
+  Ethernet First вернёт их в «Выкл» и покажет уведомление (`WDF\IdleInWorkingState` отключается
+  сразу в живой сессии через `MSPower_DeviceEnable`, а ключи класса драйвера — в реестре до следующей перезагрузки).
+  Исходные значения сохраняются в
+  `C:\ProgramData\EthernetFirst\original-adapter-power.json` и возвращаются при удалении;
+  адаптер **никогда** не перезапускается, поэтому связь не рвётся. Фильтр Realtek Dragon (`nt_rtf64`) только
   обнаруживается — отвязывать его на живом адаптере опасно.
+- `autoProtectDhcpLease` (по умолчанию `true`): защита от потери проводного интернета при зависании
+  системной службы `Dhcp` / `HNS` в Windows 11 (когда роутер выдал аренду, например, на 7 часов,
+  а зависший DHCP-клиент перестал отправлять `DHCPREQUEST` и ровно по истечении `ValidLifetime`
+  сбрасывает рабочий Ethernet в `169.254.x.x`). При остатке аренды менее 45 минут на живом проводе
+  время жизни IPv4 бесшовно продлевается на месте (`Set-NetIPAddress`), а при уже потерянном адресе —
+  безопасно восстанавливается в `ActiveStore` из последнего проверенного состояния (`last-good-wired-ipv4.json`)
+  с проверкой связи и без изменения `PersistentStore`.
 
 ## Диагностика и удаление
 
@@ -96,5 +105,5 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-Core.ps1
 
 ## Разбор отвалов Realtek 2.5GbE (RTL8125) и баги
 
-- [Почему отваливается проводной Ethernet (Realtek 2.5GbE / RTL8125) и как безопасно починить](docs/REALTEK-25GBE-DROPOUTS.md) — энергосбережение чипа и его сброс после обновлений драйвера, PCIe ASPM, конфликтный фильтр `Realtek Dragon` (`nt_rtf64` / `rtf64x64.sys`), зависание `rt25cx21` в Код 22 и эффект домино с VPN/Wi-Fi.
+- [Почему отваливается проводной Ethernet (Realtek 2.5GbE / RTL8125) и как безопасно починить](docs/REALTEK-25GBE-DROPOUTS.md) — энергосбережение чипа и WDF `IdleInWorkingState`, сброс после обновлений драйвера, PCIe ASPM, фильтр `Realtek Dragon` (`nt_rtf64`), зависание `rt25cx21` в Код 22, отвал ровно по истечении DHCP-аренды при зависании службы `Dhcp`/`HNS` и эффект домино с VPN/Wi-Fi.
 - [Технический баг-репорт по улучшению диагностики Ethernet First](docs/BUGREPORT-realtek-disabled-ipv6-and-metrics.md) — слепая зона Кода 22, IPv6-асимметрия и расчёт метрик.

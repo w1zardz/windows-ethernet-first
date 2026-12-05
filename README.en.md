@@ -31,10 +31,16 @@ mobile tethering adapters on both IPv4 and IPv6, reacts to adapter events within
    webcam / Bonjour traffic.
 6. **Self-healing Realtek 2.5GbE (RTL8125) power settings (`autoFixAdapterPowerSaving`, default `true`):**
    when a driver update silently re-enables EEE / Green Ethernet / Gigabit Lite /
-   Power Saving Mode / ARP-NS offload or Windows device power-down, the values are
-   reverted in that NIC's driver registry only (originals backed up and restored on
-   uninstall). The adapter is never restarted, so the live link is not dropped; the
-   change takes full effect on the next reboot.
+   Power Saving Mode / ARP-NS offload, resets `PnPCapabilities`, or leaves NetAdapterCx
+   S0 idle power-down (`WDF\IdleInWorkingState = 1`) active, Ethernet First disables
+   `WDF\IdleInWorkingState` live via `MSPower_DeviceEnable` and updates the NIC's class
+   registry keys (originals backed up and restored on uninstall) without ever restarting
+   the adapter or dropping the live link.
+7. **Zero-drop DHCP lease guard (`autoProtectDhcpLease`, default `true`):**
+   protects working wired Ethernet when the Windows `Dhcp` / `HNS` service deadlocks
+   and stops renewing an active router lease (preventing sudden `ValidLifetime -> 0`
+   drops into `169.254.x.x` APIPA), extending expiring leases in-place and rescuing
+   dropped wired IPv4 in `ActiveStore` if connectivity probes succeed.
 
 ## Install / Uninstall
 

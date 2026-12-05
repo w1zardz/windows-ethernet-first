@@ -134,8 +134,13 @@ Assert ($disabledWired.Count -eq 1 -and $disabledWired[0].Problem -eq 'CM_PROB_D
 
 $driftClean = @(Test-RealtekDriftRecord -AdapterName 'Ethernet' -DriverDesc 'Realtek Gaming 2.5GbE Family Controller' -MatchingDeviceId 'PCI\VEN_10EC&DEV_8125' -RegistryValues @{
     '*EEE' = '0'; 'AdvancedEEE' = '0'; 'PowerSavingMode' = '0'; 'EnableGreenEthernet' = '0'; 'GigaLite' = '0'; '*PMARPOffload' = '0'; '*PMNSOffload' = '0'; 'PnPCapabilities' = 24
-} -RtfFilterEnabled $false)
-Assert ($driftClean.Count -eq 0) 'Hardened Realtek 2.5GbE registry must report zero drift warnings'
+} -RtfFilterEnabled $false -WdfIdleInWorkingState 0)
+Assert ($driftClean.Count -eq 0) 'Hardened Realtek 2.5GbE registry + WdfIdle=0 must report zero drift warnings'
+
+$driftWdfOnly = @(Test-RealtekDriftRecord -AdapterName 'Ethernet' -DriverDesc 'Realtek Gaming 2.5GbE Family Controller' -MatchingDeviceId 'PCI\VEN_10EC&DEV_8125' -RegistryValues @{
+    '*EEE' = '0'; 'PowerSavingMode' = '0'; 'PnPCapabilities' = 24
+} -RtfFilterEnabled $false -WdfIdleInWorkingState 1)
+Assert ($driftWdfOnly.Count -eq 1 -and $driftWdfOnly[0].Code -eq 'REALTEK_PNP_POWER_MGMT' -and $driftWdfOnly[0].Details -eq 'WdfIdleInWorkingState') 'NetAdapterCx WDF IdleInWorkingState=1 must be flagged even when PnPCapabilities=24'
 
 $driftDirty = @(Test-RealtekDriftRecord -AdapterName 'Ethernet' -DriverDesc 'Realtek Gaming 2.5GbE Family Controller' -MatchingDeviceId 'PCI\VEN_10EC&DEV_8125' -RegistryValues @{
     '*EEE' = '0'; 'PowerSavingMode' = '1'; 'EnableGreenEthernet' = '1'; 'GigaLite' = '1'
@@ -151,8 +156,10 @@ Assert (($repairPlan | Where-Object Name -eq 'PnPCapabilities').Value -eq 24) 'P
 Assert (@(Get-RealtekPowerRepairPlan -DriverDesc 'Intel(R) Ethernet I225-V' -MatchingDeviceId 'PCI\VEN_8086&DEV_15F3' -RegistryValues @{ 'PowerSavingMode' = '1' }).Count -eq 0) 'Non-Realtek NICs must never be modified'
 Assert (@(Get-RealtekPowerRepairPlan -DriverDesc 'Realtek Gaming 2.5GbE Family Controller' -MatchingDeviceId '' -RegistryValues @{ 'PnPCapabilities' = 24 }).Count -eq 0) 'Unsupported keywords must never be invented'
 
-# Self-healing end-to-end on a throwaway HKCU tree (never the real NIC class key).
+# Self-healing end-to-end on a throwaway HKCU tree (never the real NIC class or Enum key).
 $testRoot = 'HKCU:\Software\EthernetFirstTest-' + [Guid]::NewGuid().ToString('N')
+$testEnumRoot = 'HKCU:\Software\EthernetFirstEnumTest-' + [Guid]::NewGuid().ToString('N')
+$testPnpId = 'PCI\VEN_10EC&DEV_8125\TEST01'
 $powerBackup = Join-Path ([IO.Path]::GetTempPath()) ('ethernet-first-power-' + [Guid]::NewGuid() + '.json')
 try {
     New-Item -Path "$testRoot\0001" -Force | Out-Null
@@ -166,23 +173,30 @@ try {
     foreach ($kw in @('*EEE', 'PowerSavingMode', 'EnableGreenEthernet', 'GigaLite', '*PMARPOffload')) {
         New-ItemProperty -Path $k -Name $kw -Value '1' -PropertyType String | Out-Null
     }
-    $fixed = @(Repair-RealtekPowerSaving -InterfaceGuid '{nic}' -BackupPath $powerBackup -ClassRoot $testRoot)
+    $wdfKey = Join-Path (Join-Path $testEnumRoot $testPnpId) 'Device Parameters\WDF'
+    New-Item -Path $wdfKey -Force | Out-Null
+    New-ItemProperty -Path $wdfKey -Name 'IdleInWorkingState' -Value 1 -PropertyType DWord | Out-Null
+
+    $fixed = @(Repair-RealtekPowerSaving -InterfaceGuid '{nic}' -BackupPath $powerBackup -ClassRoot $testRoot -PnpDeviceId $testPnpId -EnumRoot $testEnumRoot)
     $after = Get-ItemProperty -Path $k
-    Assert ($fixed.Count -eq 6 -and $after.PowerSavingMode -eq '0' -and $after.'*EEE' -eq '0' -and $after.PnPCapabilities -eq 24) 'Repair must zero power keys and set PnPCapabilities=24'
+    Assert ($fixed.Count -eq 7 -and ($fixed -contains 'WdfIdleInWorkingState') -and $after.PowerSavingMode -eq '0' -and $after.'*EEE' -eq '0' -and $after.PnPCapabilities -eq 24) 'Repair must zero power keys, set PnPCapabilities=24, and clear WdfIdleInWorkingState'
+    Assert ((Get-WdfIdleState -PnpDeviceId $testPnpId -EnumRoot $testEnumRoot) -eq 0) 'WdfIdleInWorkingState must be 0 after repair'
     Assert ((Get-Item -Path $k).GetValueKind('PowerSavingMode') -eq 'String' -and (Get-Item -Path $k).GetValueKind('PnPCapabilities') -eq 'DWord') 'Repair must preserve driver value types'
     Assert ($null -eq $after.PSObject.Properties['AdvancedEEE']) 'Repair must not create keywords the driver does not expose'
     Assert ((Get-ItemProperty -Path "$testRoot\0001").PowerSavingMode -eq '1') 'Repair must only touch the class key of the matching adapter GUID'
-    Assert (@(Repair-RealtekPowerSaving -InterfaceGuid '{nic}' -BackupPath $powerBackup -ClassRoot $testRoot).Count -eq 0) 'Second repair run must be a no-op'
-    Assert (@(Read-JsonArray $powerBackup).Count -eq 6) 'Backup must hold original values exactly once'
+    Assert (@(Repair-RealtekPowerSaving -InterfaceGuid '{nic}' -BackupPath $powerBackup -ClassRoot $testRoot -PnpDeviceId $testPnpId -EnumRoot $testEnumRoot).Count -eq 0) 'Second repair run must be a no-op'
+    Assert (@(Read-JsonArray $powerBackup).Count -eq 7) 'Backup must hold original class + WDF values exactly once'
     Set-ItemProperty -Path $k -Name 'GigaLite' -Value '1'
-    [void](Repair-RealtekPowerSaving -InterfaceGuid '{nic}' -BackupPath $powerBackup -ClassRoot $testRoot)
-    Assert (@(Read-JsonArray $powerBackup).Count -eq 6 -and (Get-ItemProperty -Path $k).GigaLite -eq '0') 'Repeated drift must be fixed again without overwriting the original backup'
-    Restore-RealtekPowerSettings -BackupPath $powerBackup -ClassRoot $testRoot
+    [void](Repair-RealtekPowerSaving -InterfaceGuid '{nic}' -BackupPath $powerBackup -ClassRoot $testRoot -PnpDeviceId $testPnpId -EnumRoot $testEnumRoot)
+    Assert (@(Read-JsonArray $powerBackup).Count -eq 7 -and (Get-ItemProperty -Path $k).GigaLite -eq '0') 'Repeated drift must be fixed again without overwriting the original backup'
+    Restore-RealtekPowerSettings -BackupPath $powerBackup -ClassRoot $testRoot -EnumRoot $testEnumRoot
     $restored = Get-ItemProperty -Path $k
     Assert ($restored.PowerSavingMode -eq '1' -and $restored.'*PMARPOffload' -eq '1' -and $null -eq $restored.PSObject.Properties['PnPCapabilities']) 'Restore must return original values and remove keys that did not exist'
+    Assert ((Get-WdfIdleState -PnpDeviceId $testPnpId -EnumRoot $testEnumRoot) -eq 1) 'Restore must restore WdfIdleInWorkingState=1'
     Assert (@(Read-JsonArray $powerBackup).Count -eq 0) 'Successful power restore clears its backup'
 } finally {
     Remove-Item -Path $testRoot -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path $testEnumRoot -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $powerBackup -ErrorAction SilentlyContinue
 }
 
@@ -267,5 +281,86 @@ try {
     Assert $failed 'Missing adapter must report incomplete restoration'
     Assert (@(Read-JsonArray $ledger).Count -eq 1) 'Missing adapter backup must be retained'
 } finally { Remove-Item -LiteralPath $ledger -ErrorAction SilentlyContinue }
+
+# DHCP lease deadlock protection & ActiveStore IPv4 rescue tests (zero live OS impact).
+$leaseLinks = @(
+    [pscustomobject]@{ Guid = 'eth-guid'; Index = 23; Name = 'Ethernet'; Kind = 'Wired'; Family = 'IPv4'; Healthy = $true },
+    [pscustomobject]@{ Guid = 'wifi-guid'; Index = 11; Name = 'Wi-Fi'; Kind = 'WiFi'; Family = 'IPv4'; Healthy = $true },
+    [pscustomobject]@{ Guid = 'dead-guid'; Index = 30; Name = 'Ethernet 3'; Kind = 'Wired'; Family = 'IPv4'; Healthy = $false }
+)
+$leaseAddrs = @(
+    [pscustomobject]@{ InterfaceIndex = 23; AddressFamily = 'IPv4'; IPAddress = '192.168.1.50'; PrefixLength = 24; PrefixOrigin = 'Dhcp'; ValidLifetime = [TimeSpan]::FromMinutes(18); SkipAsSource = $false },
+    [pscustomobject]@{ InterfaceIndex = 23; AddressFamily = 'IPv4'; IPAddress = '169.254.10.20'; PrefixLength = 16; PrefixOrigin = 'Dhcp'; ValidLifetime = [TimeSpan]::FromMinutes(10); SkipAsSource = $false },
+    [pscustomobject]@{ InterfaceIndex = 11; AddressFamily = 'IPv4'; IPAddress = '192.168.1.51'; PrefixLength = 24; PrefixOrigin = 'Dhcp'; ValidLifetime = [TimeSpan]::FromMinutes(10); SkipAsSource = $false },
+    [pscustomobject]@{ InterfaceIndex = 30; AddressFamily = 'IPv4'; IPAddress = '192.168.2.50'; PrefixLength = 24; PrefixOrigin = 'Dhcp'; ValidLifetime = [TimeSpan]::FromMinutes(10); SkipAsSource = $false }
+)
+$guardPlan = @(Get-DhcpLeaseGuardPlan -Links $leaseLinks -Addresses $leaseAddrs -MinRemainingMinutes 45)
+Assert ($guardPlan.Count -eq 1 -and $guardPlan[0].IPAddress -eq '192.168.1.50' -and $guardPlan[0].RemainingMinutes -eq 18) 'DHCP lease guard must select only healthy Wired non-APIPA IPv4 expiring within threshold'
+
+$freshAddrs = @(
+    [pscustomobject]@{ InterfaceIndex = 23; AddressFamily = 'IPv4'; IPAddress = '192.168.1.50'; PrefixLength = 24; PrefixOrigin = 'Dhcp'; ValidLifetime = [TimeSpan]::FromHours(6); SkipAsSource = $false },
+    [pscustomobject]@{ InterfaceIndex = 23; AddressFamily = 'IPv4'; IPAddress = '10.0.0.5'; PrefixLength = 24; PrefixOrigin = 'Manual'; ValidLifetime = [TimeSpan]::MaxValue; SkipAsSource = $false }
+)
+Assert (@(Get-DhcpLeaseGuardPlan -Links $leaseLinks -Addresses $freshAddrs -MinRemainingMinutes 45).Count -eq 0) 'Fresh DHCP leases and permanent static IPs must never be touched'
+
+$script:extendedCalls = 0
+function Set-NetIPAddress {
+    param($InterfaceIndex, $IPAddress, $ValidLifetime, $PreferredLifetime, $ErrorAction)
+    Assert ($InterfaceIndex -eq 23 -and $IPAddress -eq '192.168.1.50' -and ([TimeSpan]$ValidLifetime).TotalHours -eq 4) 'Protect-WiredDhcpLeases must extend lifetime in-place'
+    $script:extendedCalls++
+}
+$extResult = @(Protect-WiredDhcpLeases -GuardPlan $guardPlan -ExtendHours 4)
+Assert ($extResult.Count -eq 1 -and $script:extendedCalls -eq 1) 'Protect-WiredDhcpLeases must report extended lease'
+
+$savedIpPath = Join-Path ([IO.Path]::GetTempPath()) ('ethernet-first-lastip-' + [Guid]::NewGuid() + '.json')
+$script:mockIpAdded = 0
+$script:mockIpRemoved = 0
+$script:mockRouteAdded = 0
+$script:mockRouteRemoved = 0
+$script:mockLastPolicyStore = ''
+function New-NetIPAddress {
+    param($InterfaceIndex, $IPAddress, $PrefixLength, $ValidLifetime, $PreferredLifetime, $PolicyStore, $ErrorAction)
+    $script:mockIpAdded++
+    $script:mockLastPolicyStore = [string]$PolicyStore
+}
+function Remove-NetIPAddress {
+    param($InterfaceIndex, $IPAddress, $PolicyStore, $Confirm, $ErrorAction)
+    $script:mockIpRemoved++
+}
+function Get-NetRoute {
+    param($InterfaceIndex, $DestinationPrefix, $ErrorAction)
+    return @()
+}
+function New-NetRoute {
+    param($InterfaceIndex, $DestinationPrefix, $NextHop, $RouteMetric, $PolicyStore, $ErrorAction)
+    $script:mockRouteAdded++
+}
+function Remove-NetRoute {
+    param($InterfaceIndex, $DestinationPrefix, $NextHop, $PolicyStore, $Confirm, $ErrorAction)
+    $script:mockRouteRemoved++
+}
+try {
+    $mockRoutes = @([pscustomobject]@{ InterfaceIndex = 23; AddressFamily = 'IPv4'; NextHop = '192.168.1.1'; RouteMetric = 2015 })
+    Save-LastGoodWiredIPv4 -Links $leaseLinks -Addresses $leaseAddrs -Routes $mockRoutes -StatePath $savedIpPath
+    $savedEntries = @(Read-JsonArray $savedIpPath)
+    Assert ($savedEntries.Count -eq 1 -and $savedEntries[0].IPAddress -eq '192.168.1.50' -and $savedEntries[0].NextHop -eq '192.168.1.1') 'Save-LastGoodWiredIPv4 must persist proven wired IPv4 and gateway'
+
+    $upWired = @([pscustomobject]@{ InterfaceGuid = 'eth-guid'; ifIndex = 23; Name = 'Ethernet'; MediaConnectionState = 'Connected' })
+    $missing = @{}
+    $lastRescue = @{}
+    # First missing check waits so normal DHCP gets first chance.
+    $r1 = @(Repair-ExpiredWiredIPv4 -UpWiredAdapters $upWired -Links @() -StatePath $savedIpPath -MissingCounts $missing -LastRescueAt $lastRescue -ProbeRunner { 1 })
+    Assert ($r1.Count -eq 0 -and $script:mockIpAdded -eq 0) 'First missing IPv4 check must wait for normal DHCP'
+    # Second missing check rescues into ActiveStore when probe succeeds.
+    $r2 = @(Repair-ExpiredWiredIPv4 -UpWiredAdapters $upWired -Links @() -StatePath $savedIpPath -MissingCounts $missing -LastRescueAt $lastRescue -ProbeRunner { 1 })
+    Assert ($r2.Count -eq 1 -and $script:mockIpAdded -eq 1 -and $script:mockRouteAdded -eq 1 -and $script:mockIpRemoved -eq 0 -and $script:mockLastPolicyStore -eq 'ActiveStore') 'Second missing check must restore IPv4 + route into ActiveStore only'
+    # Failed probe rolls back cleanly.
+    $missing['eth-guid'] = 1
+    $lastRescue.Clear()
+    $r3 = @(Repair-ExpiredWiredIPv4 -UpWiredAdapters $upWired -Links @() -StatePath $savedIpPath -MissingCounts $missing -LastRescueAt $lastRescue -ProbeRunner { 0 })
+    Assert ($r3.Count -eq 0 -and $script:mockIpRemoved -eq 1 -and $script:mockRouteRemoved -eq 1) 'Failed verification after rescue must roll back ActiveStore IP and route'
+} finally {
+    Remove-Item -LiteralPath $savedIpPath -ErrorAction SilentlyContinue
+}
 
 Write-Output "PASS: $script:count assertions; pre-compiled probe & NetworkWatch verified. No system settings changed."
