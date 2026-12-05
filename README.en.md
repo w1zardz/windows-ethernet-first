@@ -29,6 +29,12 @@ mobile tethering adapters on both IPv4 and IPv6, reacts to adapter events within
 5. **Actionable notifications only:** no startup toast spam, no false positives on
    VPN IPv6 KillSwitch blocks, and no false alarms on local `172.20.10.x` USB
    webcam / Bonjour traffic.
+6. **Self-healing Realtek 2.5GbE (RTL8125) power settings (`autoFixAdapterPowerSaving`, default `true`):**
+   when a driver update silently re-enables EEE / Green Ethernet / Gigabit Lite /
+   Power Saving Mode / ARP-NS offload or Windows device power-down, the values are
+   reverted in that NIC's driver registry only (originals backed up and restored on
+   uninstall). The adapter is never restarted, so the live link is not dropped; the
+   change takes full effect on the next reboot.
 
 ## Install / Uninstall
 

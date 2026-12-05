@@ -21,7 +21,16 @@ $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdenti
 if (($Apply -or $Restore) -and -not $admin) { throw 'Apply/restore needs an administrator PowerShell. Run install.bat for automatic startup.' }
 New-Item -ItemType Directory -Path $StateDirectory -Force | Out-Null
 $backupPath = Join-Path $StateDirectory 'original-metrics.json'
-if ($Restore) { Restore-Priorities $backupPath; Write-Output 'Original interface settings restored.'; exit }
+$powerBackupPath = Join-Path $StateDirectory 'original-adapter-power.json'
+$powerPendingPath = Join-Path $StateDirectory 'adapter-power-pending.json'
+if ($Restore) {
+    $powerRestoreError = $null
+    try { Restore-RealtekPowerSettings $powerBackupPath } catch { $powerRestoreError = $_ }
+    Restore-Priorities $backupPath
+    if ($powerRestoreError) { throw $powerRestoreError }
+    Write-Output 'Original interface settings restored.'
+    exit
+}
 
 $probeSource = Join-Path $PSScriptRoot 'src\Probe.cs'
 $prebuiltDll = Join-Path $PSScriptRoot 'EthernetFirst.Probe.dll'
@@ -30,6 +39,7 @@ Initialize-EthernetFirstRuntime -SourcePath $probeSource -PrebuiltDllPath $prebu
 
 $overrides = @{}
 $notifyOnMobileConnect = $false
+$autoFixAdapterPowerSaving = $true
 $probeTargets = @{
     IPv4 = @('77.88.55.80', '1.1.1.1', '8.8.8.8')
     IPv6 = @('2a02:6b8::feed:0ff', '2606:4700:4700::1111', '2001:4860:4860::8888')
@@ -44,6 +54,9 @@ if (Test-Path -LiteralPath $ConfigPath) {
     }
     if ($config.PSObject.Properties['notifyOnMobileConnect']) {
         $notifyOnMobileConnect = [bool]$config.notifyOnMobileConnect
+    }
+    if ($config.PSObject.Properties['autoFixAdapterPowerSaving']) {
+        $autoFixAdapterPowerSaving = [bool]$config.autoFixAdapterPowerSaving
     }
     foreach ($family in @('IPv4','IPv6')) {
         $property = $config.PSObject.Properties['probe' + $family]
@@ -94,6 +107,19 @@ try {
     $lastHardwareCheckAt = [DateTime]::MinValue
     $lastWarningKey = ''
 
+    # Registry fixes take effect when the driver reloads; remember them until the next boot.
+    $bootTime = [DateTime]::MinValue
+    try { $bootTime = ([DateTime](Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime).ToUniversalTime() } catch { }
+    $powerPending = $null
+    if (Test-Path -LiteralPath $powerPendingPath) {
+        try {
+            $savedPending = Get-Content -LiteralPath $powerPendingPath -Raw | ConvertFrom-Json
+            $savedBoot = [DateTime]::Parse([string]$savedPending.bootTime, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+            if ($bootTime -ne [DateTime]::MinValue -and [Math]::Abs(($bootTime - $savedBoot).TotalSeconds) -lt 120) { $powerPending = $savedPending }
+        } catch { }
+        if (-not $powerPending -and -not $readOnlyProbe) { Remove-Item -LiteralPath $powerPendingPath -Force -ErrorAction SilentlyContinue }
+    }
+
     $includeHiddenNext = $true
 
     do {
@@ -130,6 +156,31 @@ try {
                 if ($shouldRefreshHardware) {
                     $cachedAdapterWarnings = @(Get-WiredAdapterWarnings -WiredAdapters $snapshot.UpWiredAdapters)
                     $lastHardwareCheckAt = [DateTime]::UtcNow
+                }
+            }
+
+            # Self-heal: a driver update (Windows Update / vendor tools) silently re-enables Realtek power saving.
+            # Revert it in the driver registry only - the live link is never restarted.
+            $powerFixedNow = @()
+            if ($Apply -and $autoFixAdapterPowerSaving -and
+                @($cachedAdapterWarnings | Where-Object { $_.Code -in @('REALTEK_POWER_SAVING_DRIFT', 'REALTEK_PNP_POWER_MGMT') }).Count) {
+                foreach ($wiredAdapter in @($snapshot.UpWiredAdapters)) {
+                    try {
+                        $fixedNames = @(Repair-RealtekPowerSaving -InterfaceGuid ([string]$wiredAdapter.InterfaceGuid) -BackupPath $powerBackupPath)
+                        if ($fixedNames.Count) { $powerFixedNow += [pscustomobject]@{ Adapter = [string]$wiredAdapter.Name; Settings = ($fixedNames -join ', ') } }
+                    } catch {
+                        Write-Warning "Realtek power-saving repair failed on $($wiredAdapter.Name): $($_.Exception.Message)"
+                    }
+                }
+                if ($powerFixedNow.Count) {
+                    $previousSettings = if ($powerPending) { @($powerPending.fixes) } else { @() }
+                    $powerPending = [pscustomobject]@{
+                        bootTime = $bootTime.ToString('o')
+                        fixedAt = [DateTime]::UtcNow.ToString('o')
+                        fixes = @($previousSettings + $powerFixedNow)
+                    }
+                    Write-AtomicJson $powerPendingPath $powerPending
+                    $cachedAdapterWarnings = @(Get-WiredAdapterWarnings -WiredAdapters $snapshot.UpWiredAdapters)
                 }
             }
 
@@ -272,6 +323,19 @@ try {
                 }
             }
 
+            foreach ($fix in $powerFixedNow) {
+                $fixMsg = if ($ru) {
+                    "Энергосбережение Realtek на $($fix.Adapter) снова было включено (вероятно, после обновления драйвера) и отключено автоматически: $($fix.Settings). Сеть не перезапускалась; полностью применится после перезагрузки."
+                } else {
+                    "Realtek power saving on $($fix.Adapter) was re-enabled (likely by a driver update) and has been disabled automatically: $($fix.Settings). The link was not restarted; takes full effect after reboot."
+                }
+                $messages += $fixMsg
+                $alertReasons += $fixMsg
+            }
+            if ($powerPending -and -not $powerFixedNow.Count) {
+                $messages += $(if ($ru) { 'Энергосбережение Realtek отключено в настройках драйвера; полностью вступит в силу после перезагрузки.' } else { 'Realtek power saving is disabled in the driver settings; takes full effect after reboot.' })
+            }
+
             # Fast 2-second confirmation retry if a physical probe failed transiently or is recovering from outage.
             foreach ($link in $snapshot.Links) {
                 if (-not $link.ProbeBlocked -and ((-not $link.ProbeSuccess -and $link.Healthy -ne $false) -or ($link.ProbeSuccess -and $link.Healthy -ne $true))) {
@@ -291,6 +355,7 @@ try {
                 wifiTraffic = $wifiTraffic
                 disabledWiredAdapters = $cachedDisabledWired
                 adapterWarnings = $cachedAdapterWarnings
+                adapterPowerFixPendingReboot = [bool]$powerPending
                 virtualDefaultPresent = $virtualDefaultPresent
             }
             if (-not $readOnlyProbe) {
