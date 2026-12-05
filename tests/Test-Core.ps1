@@ -142,6 +142,50 @@ $driftDirty = @(Test-RealtekDriftRecord -AdapterName 'Ethernet' -DriverDesc 'Rea
 } -RtfFilterEnabled $true)
 Assert ($driftDirty.Count -eq 3) 'Realtek drift detector must flag nt_rtf64, power-saving keys, and missing PnPCapabilities'
 
+# Self-healing Realtek power saving: pure planner.
+$repairPlan = @(Get-RealtekPowerRepairPlan -DriverDesc 'Realtek Gaming 2.5GbE Family Controller' -MatchingDeviceId 'PCI\VEN_10EC&DEV_8125' -RegistryValues @{
+    '*EEE' = '0'; 'PowerSavingMode' = '1'; 'GigaLite' = '1'; 'PnPCapabilities' = 8
+})
+Assert (($repairPlan.Name -join ',') -eq 'PowerSavingMode,GigaLite,PnPCapabilities') 'Repair plan must only touch enabled power keys and incomplete PnPCapabilities'
+Assert (($repairPlan | Where-Object Name -eq 'PnPCapabilities').Value -eq 24) 'PnPCapabilities must keep existing bits and add 0x18'
+Assert (@(Get-RealtekPowerRepairPlan -DriverDesc 'Intel(R) Ethernet I225-V' -MatchingDeviceId 'PCI\VEN_8086&DEV_15F3' -RegistryValues @{ 'PowerSavingMode' = '1' }).Count -eq 0) 'Non-Realtek NICs must never be modified'
+Assert (@(Get-RealtekPowerRepairPlan -DriverDesc 'Realtek Gaming 2.5GbE Family Controller' -MatchingDeviceId '' -RegistryValues @{ 'PnPCapabilities' = 24 }).Count -eq 0) 'Unsupported keywords must never be invented'
+
+# Self-healing end-to-end on a throwaway HKCU tree (never the real NIC class key).
+$testRoot = 'HKCU:\Software\EthernetFirstTest-' + [Guid]::NewGuid().ToString('N')
+$powerBackup = Join-Path ([IO.Path]::GetTempPath()) ('ethernet-first-power-' + [Guid]::NewGuid() + '.json')
+try {
+    New-Item -Path "$testRoot\0001" -Force | Out-Null
+    New-ItemProperty -Path "$testRoot\0001" -Name 'NetCfgInstanceId' -Value '{other}' -PropertyType String | Out-Null
+    New-ItemProperty -Path "$testRoot\0001" -Name 'PowerSavingMode' -Value '1' -PropertyType String | Out-Null
+    New-Item -Path "$testRoot\0003" -Force | Out-Null
+    $k = "$testRoot\0003"
+    New-ItemProperty -Path $k -Name 'NetCfgInstanceId' -Value '{nic}' -PropertyType String | Out-Null
+    New-ItemProperty -Path $k -Name 'DriverDesc' -Value 'Realtek Gaming 2.5GbE Family Controller' -PropertyType String | Out-Null
+    New-ItemProperty -Path $k -Name 'MatchingDeviceId' -Value 'PCI\VEN_10EC&DEV_8125' -PropertyType String | Out-Null
+    foreach ($kw in @('*EEE', 'PowerSavingMode', 'EnableGreenEthernet', 'GigaLite', '*PMARPOffload')) {
+        New-ItemProperty -Path $k -Name $kw -Value '1' -PropertyType String | Out-Null
+    }
+    $fixed = @(Repair-RealtekPowerSaving -InterfaceGuid '{nic}' -BackupPath $powerBackup -ClassRoot $testRoot)
+    $after = Get-ItemProperty -Path $k
+    Assert ($fixed.Count -eq 6 -and $after.PowerSavingMode -eq '0' -and $after.'*EEE' -eq '0' -and $after.PnPCapabilities -eq 24) 'Repair must zero power keys and set PnPCapabilities=24'
+    Assert ((Get-Item -Path $k).GetValueKind('PowerSavingMode') -eq 'String' -and (Get-Item -Path $k).GetValueKind('PnPCapabilities') -eq 'DWord') 'Repair must preserve driver value types'
+    Assert ($null -eq $after.PSObject.Properties['AdvancedEEE']) 'Repair must not create keywords the driver does not expose'
+    Assert ((Get-ItemProperty -Path "$testRoot\0001").PowerSavingMode -eq '1') 'Repair must only touch the class key of the matching adapter GUID'
+    Assert (@(Repair-RealtekPowerSaving -InterfaceGuid '{nic}' -BackupPath $powerBackup -ClassRoot $testRoot).Count -eq 0) 'Second repair run must be a no-op'
+    Assert (@(Read-JsonArray $powerBackup).Count -eq 6) 'Backup must hold original values exactly once'
+    Set-ItemProperty -Path $k -Name 'GigaLite' -Value '1'
+    [void](Repair-RealtekPowerSaving -InterfaceGuid '{nic}' -BackupPath $powerBackup -ClassRoot $testRoot)
+    Assert (@(Read-JsonArray $powerBackup).Count -eq 6 -and (Get-ItemProperty -Path $k).GigaLite -eq '0') 'Repeated drift must be fixed again without overwriting the original backup'
+    Restore-RealtekPowerSettings -BackupPath $powerBackup -ClassRoot $testRoot
+    $restored = Get-ItemProperty -Path $k
+    Assert ($restored.PowerSavingMode -eq '1' -and $restored.'*PMARPOffload' -eq '1' -and $null -eq $restored.PSObject.Properties['PnPCapabilities']) 'Restore must return original values and remove keys that did not exist'
+    Assert (@(Read-JsonArray $powerBackup).Count -eq 0) 'Successful power restore clears its backup'
+} finally {
+    Remove-Item -Path $testRoot -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $powerBackup -ErrorAction SilentlyContinue
+}
+
 # Source IPv6 ULA exclusion & public IP classification tests.
 $addrFixture = @(
     [pscustomobject]@{ InterfaceIndex = 21; AddressFamily = 'IPv6'; IPAddress = 'fe80::1'; SkipAsSource = $false },

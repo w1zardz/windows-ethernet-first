@@ -1,4 +1,5 @@
 {
   "adapterOverrides": {},
-  "notifyOnMobileConnect": false
+  "notifyOnMobileConnect": false,
+  "autoFixAdapterPowerSaving": true
 }

@@ -56,7 +56,8 @@ Ethernet First мгновенно удерживает приоритет за �
 ```json
 {
   "adapterOverrides": {},
-  "notifyOnMobileConnect": false
+  "notifyOnMobileConnect": false,
+  "autoFixAdapterPowerSaving": true
 }
 ```
 
@@ -67,6 +68,15 @@ Ethernet First мгновенно удерживает приоритет за �
   уведомления показываются только при реальном переключении на резервную сеть,
   возврате с неё или появлении внешних интернет-соединений через телефон).
 - `probeIPv4` / `probeIPv6`: пользовательские массивы публичных IP с открытым `TCP/443`.
+- `autoFixAdapterPowerSaving` (по умолчанию `true`): самовосстановление настроек Realtek 2.5GbE (RTL8125).
+  Если обновление драйвера (Windows Update, утилиты производителя) снова включило
+  `EEE`, `Advanced EEE`, `Green Ethernet`, `Gigabit Lite`, `Power Saving Mode`, ARP/NS offload
+  или разрешило Windows отключать питание карты, Ethernet First вернёт их в «Выкл» и покажет уведомление.
+  Меняются только значения в реестре драйвера этой карты (исходные сохраняются в
+  `C:\ProgramData\EthernetFirst\original-adapter-power.json` и возвращаются при удалении);
+  адаптер **никогда** не перезапускается, поэтому связь не рвётся, а настройки полностью
+  применяются при следующей перезагрузке. Фильтр Realtek Dragon (`nt_rtf64`) только
+  обнаруживается — отвязывать его на живом адаптере опасно.
 
 ## Диагностика и удаление
 

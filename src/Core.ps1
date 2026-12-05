@@ -335,6 +335,128 @@ function Get-DisabledWiredAdapters {
     return @($results)
 }
 
+$script:NetClassRoot = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}'
+$script:RealtekPowerKeywords = @('*EEE', 'AdvancedEEE', 'PowerSavingMode', 'EnableGreenEthernet', 'GigaLite', '*PMARPOffload', '*PMNSOffload')
+
+function Test-IsRealtek25G {
+    param([string]$DriverDesc, [string]$MatchingDeviceId)
+    return ("$DriverDesc $MatchingDeviceId" -match '(?i)VEN_10EC&DEV_8125|Realtek.*2\.5GbE')
+}
+
+# Pure planner: which driver registry values must change to stop RTL8125 power-saving dropouts.
+# Only keywords the driver already exposes are changed (never invents unsupported keys),
+# except PnPCapabilities, a standard Windows NIC value (0x18 = Windows may not power the NIC down).
+function Get-RealtekPowerRepairPlan {
+    param([string]$DriverDesc, [string]$MatchingDeviceId, [hashtable]$RegistryValues)
+    if (-not (Test-IsRealtek25G $DriverDesc $MatchingDeviceId)) { return @() }
+    $plan = @()
+    foreach ($kw in $script:RealtekPowerKeywords) {
+        if ($RegistryValues.ContainsKey($kw) -and ([string]$RegistryValues[$kw] -eq '1')) {
+            $plan += [pscustomobject]@{ Name = $kw; Value = 0; Existed = $true; Original = [string]$RegistryValues[$kw] }
+        }
+    }
+    $pnpRaw = if ($RegistryValues.ContainsKey('PnPCapabilities')) { $RegistryValues['PnPCapabilities'] } else { $null }
+    $pnpInt = 0
+    $hasPnp = ($null -ne $pnpRaw) -and ([int]::TryParse([string]$pnpRaw, [ref]$pnpInt))
+    if (-not $hasPnp) {
+        $plan += [pscustomobject]@{ Name = 'PnPCapabilities'; Value = 24; Existed = $false; Original = $null }
+    } elseif (($pnpInt -band 0x18) -ne 0x18) {
+        $plan += [pscustomobject]@{ Name = 'PnPCapabilities'; Value = ($pnpInt -bor 0x18); Existed = $true; Original = [string]$pnpInt }
+    }
+    return @($plan)
+}
+
+function Find-NetClassKey {
+    param([string]$InterfaceGuid, [string]$ClassRoot = $script:NetClassRoot)
+    if (-not $InterfaceGuid) { return $null }
+    foreach ($sk in @(Get-ChildItem -LiteralPath $ClassRoot -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d{4}$' })) {
+        try {
+            $props = Get-ItemProperty -LiteralPath $sk.PSPath -ErrorAction SilentlyContinue
+            if ($props -and $props.PSObject.Properties['NetCfgInstanceId'] -and ([string]$props.NetCfgInstanceId -eq $InterfaceGuid)) {
+                $values = @{}
+                foreach ($kw in @($script:RealtekPowerKeywords + 'PnPCapabilities')) {
+                    $p = $props.PSObject.Properties[$kw]
+                    if ($p) { $values[$kw] = $p.Value }
+                }
+                return [pscustomobject]@{
+                    Path = [string]$sk.PSPath
+                    SubKey = [string]$sk.PSChildName
+                    DriverDesc = $(if ($props.PSObject.Properties['DriverDesc']) { [string]$props.DriverDesc } else { '' })
+                    MatchingDeviceId = $(if ($props.PSObject.Properties['MatchingDeviceId']) { [string]$props.MatchingDeviceId } else { '' })
+                    Values = $values
+                }
+            }
+        } catch { }
+    }
+    return $null
+}
+
+# Disables Realtek 2.5GbE power saving by writing ONLY the driver's registry values.
+# Deliberately never restarts/disables the adapter or touches NDIS bindings (that can hang rt25cx21
+# and drop the live link); the driver picks the values up on its next natural reload/reboot.
+# Original values are saved to $BackupPath BEFORE any write so -Restore can revert them exactly.
+function Repair-RealtekPowerSaving {
+    param(
+        [Parameter(Mandatory = $true)][string]$InterfaceGuid,
+        [Parameter(Mandatory = $true)][string]$BackupPath,
+        [string]$ClassRoot = $script:NetClassRoot
+    )
+    $info = Find-NetClassKey -InterfaceGuid $InterfaceGuid -ClassRoot $ClassRoot
+    if (-not $info) { return @() }
+    $plan = @(Get-RealtekPowerRepairPlan -DriverDesc $info.DriverDesc -MatchingDeviceId $info.MatchingDeviceId -RegistryValues $info.Values)
+    if (-not $plan.Count) { return @() }
+
+    $key = Get-Item -LiteralPath $info.Path -ErrorAction Stop
+    $backup = @()
+    if (Test-Path -LiteralPath $BackupPath) { $backup = @(Read-JsonArray $BackupPath) }
+    $backupChanged = $false
+    $items = @()
+    foreach ($item in $plan) {
+        $kind = if ($item.Existed) { [string]$key.GetValueKind($item.Name) } elseif ($item.Name -eq 'PnPCapabilities') { 'DWord' } else { 'String' }
+        if ($kind -notin @('String', 'DWord')) { continue }
+        $items += [pscustomobject]@{ Name = $item.Name; Value = $item.Value; Kind = $kind }
+        if (-not @($backup | Where-Object { $_.Guid -eq $InterfaceGuid -and $_.Name -eq $item.Name }).Count) {
+            $backup += [pscustomobject]@{
+                Guid = $InterfaceGuid; Name = $item.Name; Existed = [bool]$item.Existed
+                Original = $item.Original; Kind = $kind; DriverDesc = $info.DriverDesc
+            }
+            $backupChanged = $true
+        }
+    }
+    $key.Close()
+    if ($backupChanged) { Write-AtomicJson $BackupPath @($backup) }
+
+    $applied = @()
+    foreach ($it in $items) {
+        $value = if ($it.Kind -eq 'DWord') { [int]$it.Value } else { [string]$it.Value }
+        Set-ItemProperty -LiteralPath $info.Path -Name $it.Name -Value $value -Type $it.Kind -ErrorAction Stop
+        $readBack = (Get-ItemProperty -LiteralPath $info.Path -Name $it.Name -ErrorAction Stop).($it.Name)
+        if ([string]$readBack -ne [string]$value) { throw "Registry read-back mismatch for $($it.Name)" }
+        $applied += $it.Name
+    }
+    return @($applied)
+}
+
+function Restore-RealtekPowerSettings {
+    param([string]$BackupPath, [string]$ClassRoot = $script:NetClassRoot)
+    if (-not (Test-Path -LiteralPath $BackupPath)) { return }
+    $remaining = @()
+    foreach ($saved in @(Read-JsonArray $BackupPath)) {
+        $info = Find-NetClassKey -InterfaceGuid ([string]$saved.Guid) -ClassRoot $ClassRoot
+        if (-not $info) { $remaining += $saved; continue }
+        try {
+            if ($saved.Existed) {
+                $value = if ([string]$saved.Kind -eq 'DWord') { [int]$saved.Original } else { [string]$saved.Original }
+                Set-ItemProperty -LiteralPath $info.Path -Name $saved.Name -Value $value -Type ([string]$saved.Kind) -ErrorAction Stop
+            } else {
+                Remove-ItemProperty -LiteralPath $info.Path -Name $saved.Name -ErrorAction SilentlyContinue
+            }
+        } catch { $remaining += $saved; Write-Warning $_.Exception.Message }
+    }
+    Write-AtomicJson $BackupPath @($remaining)
+    if ($remaining.Count) { throw 'Some adapter power settings could not be restored; their backup was retained.' }
+}
+
 function Test-RealtekDriftRecord {
     param(
         [string]$AdapterName,
@@ -351,8 +473,7 @@ function Test-RealtekDriftRecord {
             Details = 'nt_rtf64'
         }
     }
-    $isRealtek25G = ("$DriverDesc $MatchingDeviceId" -match '(?i)VEN_10EC&DEV_8125|Realtek.*2\.5GbE')
-    if (-not $isRealtek25G) { return @($warnings) }
+    if (-not (Test-IsRealtek25G $DriverDesc $MatchingDeviceId)) { return @($warnings) }
 
     $enabledPowerKeys = @()
     foreach ($kw in @('*EEE', 'AdvancedEEE', 'PowerSavingMode', 'EnableGreenEthernet', 'GigaLite', '*PMARPOffload', '*PMNSOffload')) {
@@ -383,12 +504,6 @@ function Test-RealtekDriftRecord {
 function Get-WiredAdapterWarnings {
     param([object[]]$WiredAdapters)
     if (-not $WiredAdapters -or -not $WiredAdapters.Count) { return @() }
-    $classRoot = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}'
-    $subkeys = @()
-    try {
-        $subkeys = @(Get-ChildItem -LiteralPath $classRoot -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d{4}$' })
-    } catch { }
-
     $warnings = @()
     foreach ($adapter in $WiredAdapters) {
         $guid = [string]$adapter.InterfaceGuid
@@ -399,27 +514,10 @@ function Get-WiredAdapterWarnings {
             if ($binding -and $binding.Enabled) { $rtfEnabled = $true }
         } catch { }
 
-        $matchedProps = $null
-        foreach ($sk in $subkeys) {
-            try {
-                $props = Get-ItemProperty -LiteralPath $sk.PSPath -ErrorAction SilentlyContinue
-                if ($props -and $props.PSObject.Properties['NetCfgInstanceId'] -and ([string]$props.NetCfgInstanceId -eq $guid)) {
-                    $matchedProps = $props
-                    break
-                }
-            } catch { }
-        }
-        $regMap = @{}
-        $desc = [string]$adapter.InterfaceDescription
-        $matchId = ''
-        if ($matchedProps) {
-            if ($matchedProps.PSObject.Properties['DriverDesc']) { $desc = [string]$matchedProps.DriverDesc }
-            if ($matchedProps.PSObject.Properties['MatchingDeviceId']) { $matchId = [string]$matchedProps.MatchingDeviceId }
-            foreach ($kw in @('*EEE', 'AdvancedEEE', 'PowerSavingMode', 'EnableGreenEthernet', 'GigaLite', '*PMARPOffload', '*PMNSOffload', 'PnPCapabilities')) {
-                $p = $matchedProps.PSObject.Properties[$kw]
-                if ($p) { $regMap[$kw] = $p.Value }
-            }
-            $warnings += @(Test-RealtekDriftRecord -AdapterName $name -DriverDesc $desc -MatchingDeviceId $matchId -RegistryValues $regMap -RtfFilterEnabled $rtfEnabled)
+        $info = Find-NetClassKey -InterfaceGuid $guid
+        if ($info) {
+            $desc = if ($info.DriverDesc) { $info.DriverDesc } else { [string]$adapter.InterfaceDescription }
+            $warnings += @(Test-RealtekDriftRecord -AdapterName $name -DriverDesc $desc -MatchingDeviceId $info.MatchingDeviceId -RegistryValues $info.Values -RtfFilterEnabled $rtfEnabled)
         } elseif ($rtfEnabled) {
             $warnings += @(Test-RealtekDriftRecord -AdapterName $name -DriverDesc '' -MatchingDeviceId '' -RegistryValues @{} -RtfFilterEnabled $true)
         }
