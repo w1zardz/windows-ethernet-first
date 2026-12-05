@@ -83,3 +83,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\Test-Core.ps1
 ```
 
 Полное удаление автозапуска с откатом исходных метрик адаптеров: **uninstall.bat**.
+
+## Разбор отвалов Realtek 2.5GbE (RTL8125) и баги
+
+- [Почему отваливается проводной Ethernet (Realtek 2.5GbE / RTL8125) и как безопасно починить](docs/REALTEK-25GBE-DROPOUTS.md) — энергосбережение чипа и его сброс после обновлений драйвера, PCIe ASPM, конфликтный фильтр `Realtek Dragon` (`nt_rtf64` / `rtf64x64.sys`), зависание `rt25cx21` в Код 22 и эффект домино с VPN/Wi-Fi.
+- [Технический баг-репорт по улучшению диагностики Ethernet First](docs/BUGREPORT-realtek-disabled-ipv6-and-metrics.md) — слепая зона Кода 22, IPv6-асимметрия и расчёт метрик.
