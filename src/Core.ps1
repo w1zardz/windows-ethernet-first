@@ -134,20 +134,55 @@ function Get-PriorityPlan {
     # so newly connected USB/Wi-Fi adapters with Windows automatic metric (25-50) never hijack traffic.
     $eligible = @($Links | Where-Object { [int]$_.RouteMetric -lt 4000 })
     if (-not $eligible.Count) { return }
-    $maxRoute = [int](($eligible | Measure-Object RouteMetric -Maximum).Maximum)
-    $baseTotal = [Math]::Max(15, [Math]::Max($VirtualMetric + 10, $maxRoute + 15))
-    if ($baseTotal -gt 5900) { throw 'Virtual/default metrics are too large for safe automatic adjustment. Use monitor-only mode.' }
 
-    foreach ($link in $eligible) {
-        $rank = switch ($link.Kind) { 'Wired' { 0 } 'WiFi' { 200 } 'Mobile' { 500 } default { 800 } }
-        if ($healthyExists -and $link.Healthy -eq $false) { $rank = 2000 }
-        $total = $baseTotal + $rank
+    # Assign monotonic tier totals per rank so a secondary adapter's high RouteMetric
+    # (e.g. Wi-Fi RouteMetric=215) never inflates Wired's TotalMetric, while every managed link
+    # keeps a positive InterfaceMetric strictly above VirtualMetric.
+    $minInterfaceMetric = [Math]::Max(15, $VirtualMetric + 10)
+    if ($minInterfaceMetric -gt 5900) { throw 'Virtual/default metrics are too large for safe automatic adjustment. Use monitor-only mode.' }
+
+    $ranked = @($eligible | ForEach-Object {
+        $rank = switch ($_.Kind) { 'Wired' { 0 } 'WiFi' { 200 } 'Mobile' { 500 } default { 800 } }
+        if ($healthyExists -and $_.Healthy -eq $false) { $rank = 2000 }
+        [pscustomobject]@{ Link = $_; Rank = $rank }
+    })
+
+    $tierTotals = @{}
+    $prevRank = $null
+    $prevTotal = $null
+    foreach ($rank in @($ranked | ForEach-Object { $_.Rank } | Sort-Object -Unique)) {
+        $tierMaxRoute = [int](($ranked | Where-Object { $_.Rank -eq $rank } | ForEach-Object { [int]$_.Link.RouteMetric } | Measure-Object -Maximum).Maximum)
+        $fromPrev = if ($null -eq $prevRank) { $minInterfaceMetric + $rank } else { $prevTotal + ($rank - $prevRank) }
+        $tierTotal = [Math]::Max($fromPrev, $tierMaxRoute + $minInterfaceMetric)
+        if ($tierTotal -gt 7900) { throw 'Virtual/default metrics are too large for safe automatic adjustment. Use monitor-only mode.' }
+        $tierTotals[$rank] = $tierTotal
+        $prevRank = $rank
+        $prevTotal = $tierTotal
+    }
+
+    foreach ($entry in $ranked) {
+        $link = $entry.Link
+        $total = [int]$tierTotals[$entry.Rank]
         if ([int]$link.RouteMetric -ge $total) { continue }
         [pscustomobject]@{
             Guid = $link.Guid; Index = $link.Index; Family = $link.Family
             Metric = $total - [int]$link.RouteMetric; Name = $link.Name; Kind = $link.Kind
         }
     }
+}
+
+function Get-EffectiveLinkTotal {
+    param($Link, [hashtable]$PlannedMetrics = @{})
+    $key = "$($Link.Guid)/$($Link.Family)"
+    $routeMetric = if ($Link.PSObject.Properties['RouteMetric'] -and $null -ne $Link.RouteMetric) { [int]$Link.RouteMetric } else { 0 }
+    if ($PlannedMetrics.ContainsKey($key)) {
+        return [int]$PlannedMetrics[$key] + $routeMetric
+    }
+    if ($Link.PSObject.Properties['TotalMetric'] -and $null -ne $Link.TotalMetric) {
+        return [int]$Link.TotalMetric
+    }
+    $ifaceMetric = if ($Link.PSObject.Properties['Metric'] -and $null -ne $Link.Metric) { [int]$Link.Metric } else { 15 }
+    return $ifaceMetric + $routeMetric
 }
 
 function Get-MobileQuarantinePlan {
@@ -164,7 +199,12 @@ function Get-MobileQuarantinePlan {
     if (-not $primaryAvailable) { return }
 
     $plannedKeys = @{}
-    foreach ($p in @($ExistingPlan)) { $plannedKeys["$($p.Guid)/$($p.Family)"] = $true }
+    $plannedMetrics = @{}
+    foreach ($p in @($ExistingPlan)) {
+        $k = "$($p.Guid)/$($p.Family)"
+        $plannedKeys[$k] = $true
+        $plannedMetrics[$k] = [int]$p.Metric
+    }
 
     foreach ($adapter in $Adapters) {
         if ((Get-AdapterKind $adapter '' $Overrides) -ne 'Mobile') { continue }
@@ -172,13 +212,21 @@ function Get-MobileQuarantinePlan {
         foreach ($family in @('IPv4', 'IPv6')) {
             if ($plannedKeys.ContainsKey("$guid/$family")) { continue }
             $familyLinks = @($ActiveLinks | Where-Object { $_.Family -eq $family })
-            $nonMobileUp = @($familyLinks | Where-Object { $_.Kind -in @('Wired', 'WiFi') -and $_.Healthy -ne $false }).Count -gt 0
+            $nonMobileLinks = @($familyLinks | Where-Object { $_.Kind -in @('Wired', 'WiFi') -and $_.Healthy -ne $false })
+            $nonMobileUp = $nonMobileLinks.Count -gt 0
             $mobileFailoverActive = (-not $nonMobileUp) -and (@($familyLinks | Where-Object { $_.Kind -eq 'Mobile' -and $_.Healthy -eq $true }).Count -gt 0)
             if ($mobileFailoverActive) { continue }
             $iface = @($IpInterfaces | Where-Object { $_.InterfaceIndex -eq $adapter.ifIndex -and [string]$_.AddressFamily -eq $family } | Select-Object -First 1)
             if (-not $iface.Count) { continue }
             $vMetric = if ($VirtualMetrics.ContainsKey($family)) { [int]$VirtualMetrics[$family] } else { 0 }
-            $quarantineMetric = [Math]::Max(515, $vMetric + 510)
+            $primaryTotal = 0
+            foreach ($pl in $nonMobileLinks) {
+                $t = Get-EffectiveLinkTotal -Link $pl -PlannedMetrics $plannedMetrics
+                if ($t -gt $primaryTotal) { $primaryTotal = $t }
+            }
+            # Account for VPNs (e.g. AmneziaVPN) that raise physical Ethernet RouteMetric (e.g. 2015 -> Total 2030)
+            # so a newly plugged iPhone USB adapter never beats Ethernet at t=0.
+            $quarantineMetric = [Math]::Max(515, [Math]::Max($vMetric + 510, $primaryTotal + 500))
             if ($quarantineMetric -gt 5900) { continue }
             [pscustomobject]@{
                 Guid = $guid; Index = [int]$adapter.ifIndex; Family = $family
@@ -186,6 +234,197 @@ function Get-MobileQuarantinePlan {
             }
         }
     }
+}
+
+function Get-StandbyWifiPlan {
+    param(
+        [object[]]$Adapters,
+        [object[]]$IpInterfaces,
+        [object[]]$ExistingPlan,
+        [object[]]$ActiveLinks,
+        [hashtable]$Overrides = @{},
+        [hashtable]$VirtualMetrics = @{ IPv4 = 0; IPv6 = 0 }
+    )
+    if (-not $Adapters -or -not $IpInterfaces -or -not $ActiveLinks) { return }
+
+    $plannedKeys = @{}
+    $plannedMetrics = @{}
+    foreach ($p in @($ExistingPlan)) {
+        $k = "$($p.Guid)/$($p.Family)"
+        $plannedKeys[$k] = $true
+        $plannedMetrics[$k] = [int]$p.Metric
+    }
+
+    $wiredIpv4Healthy = @($ActiveLinks | Where-Object { $_.Family -eq 'IPv4' -and $_.Kind -eq 'Wired' -and $_.Healthy -eq $true }).Count -gt 0
+
+    foreach ($adapter in $Adapters) {
+        if ((Get-AdapterKind $adapter '' $Overrides) -ne 'WiFi') { continue }
+        $guid = [string]$adapter.InterfaceGuid
+        foreach ($family in @('IPv4', 'IPv6')) {
+            if ($plannedKeys.ContainsKey("$guid/$family")) { continue }
+            $activeWiredLinks = @($ActiveLinks | Where-Object {
+                $_.Family -eq $family -and $_.Kind -eq 'Wired' -and (
+                    $_.Healthy -eq $true -or ($family -eq 'IPv6' -and $wiredIpv4Healthy -and $_.Healthy -ne $false)
+                )
+            })
+            if (-not $activeWiredLinks.Count) { continue }
+            $iface = @($IpInterfaces | Where-Object { $_.InterfaceIndex -eq $adapter.ifIndex -and [string]$_.AddressFamily -eq $family } | Select-Object -First 1)
+            if (-not $iface.Count) { continue }
+            $vMetric = if ($VirtualMetrics.ContainsKey($family)) { [int]$VirtualMetrics[$family] } else { 0 }
+            $wiredTotal = 0
+            foreach ($wl in $activeWiredLinks) {
+                $t = Get-EffectiveLinkTotal -Link $wl -PlannedMetrics $plannedMetrics
+                if ($t -gt $wiredTotal) { $wiredTotal = $t }
+            }
+            $standbyMetric = [Math]::Max(215, [Math]::Max($vMetric + 210, $wiredTotal + 200))
+            if ($standbyMetric -gt 5900) { continue }
+            [pscustomobject]@{
+                Guid = $guid; Index = [int]$adapter.ifIndex; Family = $family
+                Metric = $standbyMetric; Name = [string]$adapter.Name; Kind = 'WiFi'
+            }
+        }
+    }
+}
+
+function Test-WifiFallbackSuppressed {
+    param(
+        [string]$Family,
+        [object[]]$SelectedLinks,
+        [object[]]$AllLinks,
+        [hashtable]$VirtualMetrics = @{ IPv4 = 0; IPv6 = 0 }
+    )
+    if ($Family -ne 'IPv6') { return $false }
+    if (-not $SelectedLinks -or -not $SelectedLinks.Count) { return $false }
+    if (@($SelectedLinks | Where-Object { $_.Kind -ne 'WiFi' }).Count -gt 0) { return $false }
+    $wiredIpv4Healthy = @($AllLinks | Where-Object { $_.Kind -eq 'Wired' -and $_.Family -eq 'IPv4' -and $_.Healthy -eq $true }).Count -gt 0
+    if (-not $wiredIpv4Healthy) { return $false }
+    $vpnOwnsIpv6 = $VirtualMetrics.ContainsKey('IPv6') -and ([int]$VirtualMetrics['IPv6'] -gt 0)
+    $allSelectedBlocked = @($SelectedLinks | Where-Object { $_.ProbeBlocked -ne $true }).Count -eq 0
+    return ($vpnOwnsIpv6 -or $allSelectedBlocked)
+}
+
+function Get-DisabledWiredAdapters {
+    param([object[]]$PnpDevices = $null)
+    if ($null -eq $PnpDevices) {
+        try {
+            $PnpDevices = @(Get-PnpDevice -Class Net -ErrorAction SilentlyContinue)
+        } catch {
+            return @()
+        }
+    }
+    $results = @()
+    foreach ($dev in @($PnpDevices)) {
+        $present = $true
+        if ($dev.PSObject.Properties['Present'] -and $null -ne $dev.Present) { $present = [bool]$dev.Present }
+        if (-not $present) { continue }
+        $instanceId = [string]$dev.InstanceId
+        if ($instanceId -notmatch '^PCI\\') { continue }
+        $name = [string]$dev.FriendlyName
+        if ($name -match '(?i)Wi-Fi|WiFi|Wireless|802\.11|Bluetooth|Virtual|Hyper-V|WAN Miniport|TAP|Tunnel|WireGuard') { continue }
+        $problem = if ($dev.PSObject.Properties['Problem'] -and $null -ne $dev.Problem) { [string]$dev.Problem } else { '' }
+        $status = if ($dev.PSObject.Properties['Status'] -and $null -ne $dev.Status) { [string]$dev.Status } else { '' }
+        $isProblem = ($problem -and $problem -ne 'CM_PROB_NONE' -and $problem -ne '0') -or ($status -and $status -ne 'OK')
+        if (-not $isProblem) { continue }
+        $results += [pscustomobject]@{
+            FriendlyName = $name
+            InstanceId = $instanceId
+            Status = $status
+            Problem = $(if ($problem) { $problem } else { $status })
+        }
+    }
+    return @($results)
+}
+
+function Test-RealtekDriftRecord {
+    param(
+        [string]$AdapterName,
+        [string]$DriverDesc,
+        [string]$MatchingDeviceId,
+        [hashtable]$RegistryValues,
+        [bool]$RtfFilterEnabled = $false
+    )
+    $warnings = @()
+    if ($RtfFilterEnabled) {
+        $warnings += [pscustomobject]@{
+            Adapter = $AdapterName
+            Code = 'REALTEK_DRAGON_FILTER'
+            Details = 'nt_rtf64'
+        }
+    }
+    $isRealtek25G = ("$DriverDesc $MatchingDeviceId" -match '(?i)VEN_10EC&DEV_8125|Realtek.*2\.5GbE')
+    if (-not $isRealtek25G) { return @($warnings) }
+
+    $enabledPowerKeys = @()
+    foreach ($kw in @('*EEE', 'AdvancedEEE', 'PowerSavingMode', 'EnableGreenEthernet', 'GigaLite', '*PMARPOffload', '*PMNSOffload')) {
+        if ($RegistryValues.ContainsKey($kw) -and ([string]$RegistryValues[$kw] -eq '1')) {
+            $enabledPowerKeys += $kw
+        }
+    }
+    if ($enabledPowerKeys.Count -gt 0) {
+        $warnings += [pscustomobject]@{
+            Adapter = $AdapterName
+            Code = 'REALTEK_POWER_SAVING_DRIFT'
+            Details = ($enabledPowerKeys -join ', ')
+        }
+    }
+    $pnpRaw = if ($RegistryValues.ContainsKey('PnPCapabilities')) { $RegistryValues['PnPCapabilities'] } else { $null }
+    $pnpInt = 0
+    $hasPnp = ($null -ne $pnpRaw) -and ([int]::TryParse([string]$pnpRaw, [ref]$pnpInt))
+    if (-not $hasPnp -or (($pnpInt -band 0x18) -ne 0x18)) {
+        $warnings += [pscustomobject]@{
+            Adapter = $AdapterName
+            Code = 'REALTEK_PNP_POWER_MGMT'
+            Details = 'PnPCapabilities'
+        }
+    }
+    return @($warnings)
+}
+
+function Get-WiredAdapterWarnings {
+    param([object[]]$WiredAdapters)
+    if (-not $WiredAdapters -or -not $WiredAdapters.Count) { return @() }
+    $classRoot = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}'
+    $subkeys = @()
+    try {
+        $subkeys = @(Get-ChildItem -LiteralPath $classRoot -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d{4}$' })
+    } catch { }
+
+    $warnings = @()
+    foreach ($adapter in $WiredAdapters) {
+        $guid = [string]$adapter.InterfaceGuid
+        $name = [string]$adapter.Name
+        $rtfEnabled = $false
+        try {
+            $binding = Get-NetAdapterBinding -Name $name -ComponentID 'nt_rtf64' -ErrorAction SilentlyContinue
+            if ($binding -and $binding.Enabled) { $rtfEnabled = $true }
+        } catch { }
+
+        $matchedProps = $null
+        foreach ($sk in $subkeys) {
+            try {
+                $props = Get-ItemProperty -LiteralPath $sk.PSPath -ErrorAction SilentlyContinue
+                if ($props -and $props.PSObject.Properties['NetCfgInstanceId'] -and ([string]$props.NetCfgInstanceId -eq $guid)) {
+                    $matchedProps = $props
+                    break
+                }
+            } catch { }
+        }
+        $regMap = @{}
+        $desc = [string]$adapter.InterfaceDescription
+        $matchId = ''
+        if ($matchedProps) {
+            if ($matchedProps.PSObject.Properties['DriverDesc']) { $desc = [string]$matchedProps.DriverDesc }
+            if ($matchedProps.PSObject.Properties['MatchingDeviceId']) { $matchId = [string]$matchedProps.MatchingDeviceId }
+            foreach ($kw in @('*EEE', 'AdvancedEEE', 'PowerSavingMode', 'EnableGreenEthernet', 'GigaLite', '*PMARPOffload', '*PMNSOffload', 'PnPCapabilities')) {
+                $p = $matchedProps.PSObject.Properties[$kw]
+                if ($p) { $regMap[$kw] = $p.Value }
+            }
+            $warnings += @(Test-RealtekDriftRecord -AdapterName $name -DriverDesc $desc -MatchingDeviceId $matchId -RegistryValues $regMap -RtfFilterEnabled $rtfEnabled)
+        } elseif ($rtfEnabled) {
+            $warnings += @(Test-RealtekDriftRecord -AdapterName $name -DriverDesc '' -MatchingDeviceId '' -RegistryValues @{} -RtfFilterEnabled $true)
+        }
+    }
+    return @($warnings)
 }
 
 function Update-Health {
@@ -253,7 +492,9 @@ function Get-NetworkSnapshot {
     $pendingLinks = @()
     $virtualMetrics = @{ IPv4 = 0; IPv6 = 0 }
     $mobileSources = @{}
+    $wifiSources = @{}
     $wifiBytes = @()
+    $upWiredAdapters = @()
 
     foreach ($adapter in $upAdapters) {
         $profile = @($profiles | Where-Object InterfaceIndex -eq $adapter.ifIndex | Select-Object -First 1)
@@ -261,6 +502,7 @@ function Get-NetworkSnapshot {
         $v4Defaults = @($routes | Where-Object { $_.InterfaceIndex -eq $adapter.ifIndex -and [string]$_.AddressFamily -eq 'IPv4' } | Sort-Object RouteMetric)
         $gatewayHint = if ($v4Defaults.Count) { [string]$v4Defaults[0].NextHop } else { '' }
         $kind = Get-AdapterKind $adapter $profileName $Overrides $gatewayHint
+        if ($kind -eq 'Wired') { $upWiredAdapters += $adapter }
 
         foreach ($family in @('IPv4', 'IPv6')) {
             $iface = @($ipInterfaces | Where-Object { $_.InterfaceIndex -eq $adapter.ifIndex -and [string]$_.AddressFamily -eq $family } | Select-Object -First 1)
@@ -277,6 +519,9 @@ function Get-NetworkSnapshot {
             if ($kind -eq 'Mobile') {
                 if (-not $mobileSources.ContainsKey([string]$adapter.Name)) { $mobileSources[[string]$adapter.Name] = @() }
                 $mobileSources[[string]$adapter.Name] += $sourceIp
+            } elseif ($kind -eq 'WiFi') {
+                if (-not $wifiSources.ContainsKey([string]$adapter.Name)) { $wifiSources[[string]$adapter.Name] = @() }
+                $wifiSources[[string]$adapter.Name] += $sourceIp
             }
             $pendingLinks += [pscustomobject]@{
                 Guid = [string]$adapter.InterfaceGuid
@@ -336,9 +581,10 @@ function Get-NetworkSnapshot {
         }
     }
 
-    # Detect actual public-Internet sockets bound to Mobile IPs (ignores local 172.20.10.x webcam/usbmux/Bonjour traffic).
+    # Detect actual public-Internet sockets bound to Mobile/Wi-Fi IPs (ignores local LAN/172.20.10.x/mDNS/NDP noise).
     $externalMobileAdapters = @()
-    if ($mobileSources.Count -gt 0) {
+    $externalWifiAdapters = @()
+    if ($mobileSources.Count -gt 0 -or $wifiSources.Count -gt 0) {
         $tcpConns = @(Get-NetTCPConnection -State Established, SynSent -ErrorAction SilentlyContinue)
         foreach ($adapterName in $mobileSources.Keys) {
             $ips = @($mobileSources[$adapterName])
@@ -347,14 +593,23 @@ function Get-NetworkSnapshot {
             })
             if ($leaking.Count -gt 0) { $externalMobileAdapters += $adapterName }
         }
+        foreach ($adapterName in $wifiSources.Keys) {
+            $ips = @($wifiSources[$adapterName])
+            $leaking = @($tcpConns | Where-Object {
+                $ips -contains $_.LocalAddress -and (Test-PublicInternetAddress $_.RemoteAddress)
+            })
+            if ($leaking.Count -gt 0) { $externalWifiAdapters += $adapterName }
+        }
     }
 
     [pscustomobject]@{
         Links = $links
         WifiTraffic = $wifiBytes
         ExternalMobileAdapters = $externalMobileAdapters
+        ExternalWifiAdapters = $externalWifiAdapters
         VirtualMetrics = $virtualMetrics
         AllAdapters = $allAdapters
+        UpWiredAdapters = $upWiredAdapters
         IpInterfaces = $ipInterfaces
     }
 }

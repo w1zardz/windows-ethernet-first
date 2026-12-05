@@ -1,8 +1,9 @@
 # Bug Report: Realtek 2.5GbE `CM_PROB_DISABLED` Blind Spot, False-Positive IPv6 Wi-Fi Fallback Alert, and Metric Inflation
 
 **Date:** 2026-12-01  
+**Status:** Fixed (2026-12-05 — see `src/Core.ps1`, `EthernetFirst.ps1`, `tests/Test-Core.ps1`)  
 **Component:** `EthernetFirst.ps1`, `src/Core.ps1`  
-**Commit tested:** `af681d4`  
+**Commit originally tested:** `af681d4`  
 **OS / Hardware:**
 - Windows 11 (26100 / 26300), Windows PowerShell 5.1
 - Wired NIC: `Realtek Gaming 2.5GbE Family Controller` (`PCI\VEN_10EC&DEV_8125`, driver `rt25cx21` `1125.27.50.920`)
