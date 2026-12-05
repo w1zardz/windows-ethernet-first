@@ -56,17 +56,91 @@ $mobileTotal = ($plan | Where-Object Kind -eq 'Mobile').Metric + 20
 Assert ($wiredTotal -lt $mobileTotal -and ($plan | Where-Object Kind -eq 'Wired').Metric -ge 15) 'Must account for route metric while keeping positive interface metric'
 Assert (@(Get-PriorityPlan @((Link 'Wired' $true 12000))).Count -eq 0) 'Custom metrics >= 4000 must not overflow or invert intended priority'
 
-# Preemptive Mobile quarantine (before iPhone DHCP even installs a default route).
+# Bug #2 regression: high Wi-Fi RouteMetric must NOT inflate Wired TotalMetric.
+$noInflatePlan = @(Get-PriorityPlan @((Link 'Wired' $true 0), (Link 'WiFi' $true 215)) 5)
+$noInflateWired = $noInflatePlan | Where-Object Kind -eq 'Wired'
+$noInflateWifi = $noInflatePlan | Where-Object Kind -eq 'WiFi'
+Assert ($noInflateWired.Metric -eq 15) 'Wi-Fi RouteMetric=215 must not inflate Wired metric above 15'
+Assert (($noInflateWifi.Metric -ge 15) -and (($noInflateWifi.Metric + 215) -gt $noInflateWired.Metric)) 'Wi-Fi must keep positive metric above VPN and total above Wired'
+
+$bug2ObservedPlan = @(Get-PriorityPlan @((Link 'Wired' $true 15), (Link 'WiFi' $true 215)) 5)
+$bug2WiredTotal = ($bug2ObservedPlan | Where-Object Kind -eq 'Wired').Metric + 15
+$bug2WifiTotal = ($bug2ObservedPlan | Where-Object Kind -eq 'WiFi').Metric + 215
+Assert ($bug2WiredTotal -le 30 -and $bug2WiredTotal -lt $bug2WifiTotal) 'Wired with RouteMetric=15 and Wi-Fi RouteMetric=215 must stay low (<=30), not inflate to 230'
+
+# AmneziaVPN 24/7 interaction: Wired RouteMetric=2015 (Total=2030) must keep Wi-Fi & Mobile strictly higher,
+# AND failover when Wired fails must cleanly put Wi-Fi below failed Wired.
+$amneziaPlan = @(Get-PriorityPlan @((Link 'Wired' $true 2015), (Link 'WiFi' $true 0), (Link 'Mobile' $true 0)) 5)
+$amzWired = $amneziaPlan | Where-Object Kind -eq 'Wired'
+$amzWifi = $amneziaPlan | Where-Object Kind -eq 'WiFi'
+$amzMobile = $amneziaPlan | Where-Object Kind -eq 'Mobile'
+Assert ($amzWired.Metric -eq 15 -and ($amzWired.Metric + 2015) -eq 2030) 'AmneziaVPN Wired RouteMetric=2015 should keep InterfaceMetric=15 (Total=2030)'
+Assert ($amzWifi.Metric -gt 2030 -and $amzMobile.Metric -gt $amzWifi.Metric) 'With AmneziaVPN RouteMetric=2015, Wi-Fi and Mobile must be pushed strictly above 2030'
+
+$amzFailover = @(Get-PriorityPlan @((Link 'Wired' $false 2015), (Link 'WiFi' $true 0)) 5)
+$amzFailWifiTotal = ($amzFailover | Where-Object Kind -eq 'WiFi').Metric
+$amzFailWiredTotal = ($amzFailover | Where-Object Kind -eq 'Wired').Metric + 2015
+Assert ($amzFailWifiTotal -lt $amzFailWiredTotal -and $amzFailWifiTotal -gt 5) 'Failover under AmneziaVPN must route Wi-Fi below dead Wired while staying above VPN'
+
+# Preemptive Mobile quarantine (including under AmneziaVPN RouteMetric=2015) & Standby Wi-Fi protection.
 $qAdapters = @(
     [pscustomobject]@{ InterfaceGuid = 'eth-guid'; ifIndex = 21; Name = 'Ethernet'; InterfaceDescription = 'Realtek Gaming 2.5GbE'; HardwareInterface = $true; MediaType = '802.3'; PhysicalMediaType = '802.3' },
+    [pscustomobject]@{ InterfaceGuid = 'wifi-guid'; ifIndex = 25; Name = 'Wi-Fi'; InterfaceDescription = 'Intel(R) Wi-Fi 6E AX211'; HardwareInterface = $true; MediaType = 'Native 802.11'; PhysicalMediaType = 'Native 802.11' },
     [pscustomobject]@{ InterfaceGuid = 'iph-guid'; ifIndex = 42; Name = 'Ethernet 2'; InterfaceDescription = 'Apple Mobile Device Ethernet'; HardwareInterface = $true; MediaType = '802.3'; PhysicalMediaType = '802.3' }
 )
 $qIfaces = @(
+    [pscustomobject]@{ InterfaceIndex = 25; AddressFamily = 'IPv4' },
+    [pscustomobject]@{ InterfaceIndex = 25; AddressFamily = 'IPv6' },
     [pscustomobject]@{ InterfaceIndex = 42; AddressFamily = 'IPv4' },
     [pscustomobject]@{ InterfaceIndex = 42; AddressFamily = 'IPv6' }
 )
 $qPlan = @(Get-MobileQuarantinePlan -Adapters $qAdapters -IpInterfaces $qIfaces -ExistingPlan @() -ActiveLinks @((Link 'Wired' $true 0 'IPv4')) -VirtualMetrics @{ IPv4 = 5; IPv6 = 5 })
 Assert ($qPlan.Count -eq 2 -and ($qPlan[0].Metric -ge 515)) 'Disconnected/DHCP-pending iPhone adapter must be preemptively quarantined on IPv4 & IPv6'
+
+$amzWiredLinkV4 = [pscustomobject]@{ Guid = 'eth-guid'; Index = 21; Family = 'IPv4'; Name = 'Ethernet'; Kind = 'Wired'; Healthy = $true; Metric = 15; RouteMetric = 2015; TotalMetric = 2030 }
+$amzWiredLinkV6 = [pscustomobject]@{ Guid = 'eth-guid'; Index = 21; Family = 'IPv6'; Name = 'Ethernet'; Kind = 'Wired'; Healthy = $null; ProbeBlocked = $true; Metric = 15; RouteMetric = 256; TotalMetric = 271 }
+$qAmzPlan = @(Get-MobileQuarantinePlan -Adapters $qAdapters -IpInterfaces $qIfaces -ExistingPlan @() -ActiveLinks @($amzWiredLinkV4, $amzWiredLinkV6) -VirtualMetrics @{ IPv4 = 5; IPv6 = 5 })
+$qAmzV4 = $qAmzPlan | Where-Object Family -eq 'IPv4'
+$qAmzV6 = $qAmzPlan | Where-Object Family -eq 'IPv6'
+Assert ($qAmzV4.Metric -ge 2530) 'Under AmneziaVPN (Ethernet Total=2030), preemptive Mobile quarantine must exceed 2030 (>=2530), not 515'
+Assert ($qAmzV6.Metric -ge 771) 'Under IPv6 RA (Ethernet Total=271), preemptive Mobile quarantine must exceed 271 (>=771)'
+
+$standbyWifi = @(Get-StandbyWifiPlan -Adapters $qAdapters -IpInterfaces $qIfaces -ExistingPlan @() -ActiveLinks @($amzWiredLinkV4, $amzWiredLinkV6) -VirtualMetrics @{ IPv4 = 5; IPv6 = 5 })
+$swV4 = $standbyWifi | Where-Object Family -eq 'IPv4'
+$swV6 = $standbyWifi | Where-Object Family -eq 'IPv6'
+Assert ($swV4.Metric -ge 2230) 'Disconnected Wi-Fi must be held above AmneziaVPN Ethernet Total=2030 (>=2230) so reconnect never hijacks at t=0'
+Assert ($swV6.Metric -ge 471) 'Disconnected Wi-Fi IPv6 must be held above Ethernet IPv6 Total=271 (>=471) while Wired IPv4 is healthy'
+
+# Bug #1 regression: IPv6 Wi-Fi fallback suppression when Wired IPv4 is healthy & VPN owns ::/0 or Wi-Fi IPv6 is ProbeBlocked.
+$wifiV6Blocked = [pscustomobject]@{ Guid = 'wifi'; Index = 25; Family = 'IPv6'; Name = 'Wi-Fi'; Kind = 'WiFi'; Healthy = $null; ProbeBlocked = $true }
+$wifiV6Healthy = [pscustomobject]@{ Guid = 'wifi'; Index = 25; Family = 'IPv6'; Name = 'Wi-Fi'; Kind = 'WiFi'; Healthy = $true; ProbeBlocked = $false }
+$wiredV4Ok = [pscustomobject]@{ Guid = 'eth'; Index = 21; Family = 'IPv4'; Name = 'Ethernet'; Kind = 'Wired'; Healthy = $true; ProbeBlocked = $false }
+$wiredV4Dead = [pscustomobject]@{ Guid = 'eth'; Index = 21; Family = 'IPv4'; Name = 'Ethernet'; Kind = 'Wired'; Healthy = $false; ProbeBlocked = $false }
+Assert (Test-WifiFallbackSuppressed -Family 'IPv6' -SelectedLinks @($wifiV6Blocked) -AllLinks @($wiredV4Ok, $wifiV6Blocked) -VirtualMetrics @{ IPv4 = 5; IPv6 = 5 }) 'IPv6 Wi-Fi alert must be suppressed when Wired IPv4 is healthy and VPN owns ::/0'
+Assert (Test-WifiFallbackSuppressed -Family 'IPv6' -SelectedLinks @($wifiV6Blocked) -AllLinks @($wiredV4Ok, $wifiV6Blocked) -VirtualMetrics @{ IPv4 = 0; IPv6 = 0 }) 'IPv6 Wi-Fi alert must be suppressed when Wired IPv4 is healthy and Wi-Fi IPv6 is ProbeBlocked'
+Assert (-not (Test-WifiFallbackSuppressed -Family 'IPv6' -SelectedLinks @($wifiV6Healthy) -AllLinks @($wiredV4Ok, $wifiV6Healthy) -VirtualMetrics @{ IPv4 = 0; IPv6 = 0 })) 'Real IPv6 split-path without VPN must NOT be suppressed'
+Assert (-not (Test-WifiFallbackSuppressed -Family 'IPv6' -SelectedLinks @($wifiV6Blocked) -AllLinks @($wiredV4Dead, $wifiV6Blocked) -VirtualMetrics @{ IPv4 = 5; IPv6 = 5 })) 'Real failover when Wired IPv4 is dead must NOT be suppressed'
+Assert (-not (Test-WifiFallbackSuppressed -Family 'IPv4' -SelectedLinks @($wifiV6Healthy) -AllLinks @($wiredV4Ok) -VirtualMetrics @{ IPv4 = 5; IPv6 = 5 })) 'IPv4 Wi-Fi fallback must NEVER be suppressed'
+
+# Bug #3 & Realtek drift regression tests.
+$pnpFixture = @(
+    [pscustomobject]@{ FriendlyName = 'Realtek Gaming 2.5GbE Family Controller'; InstanceId = 'PCI\VEN_10EC&DEV_8125&SUBSYS_E0001458'; Status = 'Error'; Problem = 'CM_PROB_DISABLED'; Present = $true },
+    [pscustomobject]@{ FriendlyName = 'Intel(R) Wi-Fi 6E AX211 160MHz'; InstanceId = 'PCI\VEN_8086&DEV_7A70'; Status = 'Error'; Problem = 'CM_PROB_DISABLED'; Present = $true },
+    [pscustomobject]@{ FriendlyName = 'Old Absent NIC'; InstanceId = 'PCI\VEN_10EC&DEV_8125&OLD'; Status = 'Unknown'; Problem = 'CM_PROB_PHANTOM'; Present = $false },
+    [pscustomobject]@{ FriendlyName = 'Healthy Ethernet'; InstanceId = 'PCI\VEN_8086&DEV_15F3'; Status = 'OK'; Problem = 'CM_PROB_NONE'; Present = $true }
+)
+$disabledWired = @(Get-DisabledWiredAdapters -PnpDevices $pnpFixture)
+Assert ($disabledWired.Count -eq 1 -and $disabledWired[0].Problem -eq 'CM_PROB_DISABLED') 'Must detect present disabled PCI wired NIC while ignoring Wi-Fi, absent, and OK devices'
+
+$driftClean = @(Test-RealtekDriftRecord -AdapterName 'Ethernet' -DriverDesc 'Realtek Gaming 2.5GbE Family Controller' -MatchingDeviceId 'PCI\VEN_10EC&DEV_8125' -RegistryValues @{
+    '*EEE' = '0'; 'AdvancedEEE' = '0'; 'PowerSavingMode' = '0'; 'EnableGreenEthernet' = '0'; 'GigaLite' = '0'; '*PMARPOffload' = '0'; '*PMNSOffload' = '0'; 'PnPCapabilities' = 24
+} -RtfFilterEnabled $false)
+Assert ($driftClean.Count -eq 0) 'Hardened Realtek 2.5GbE registry must report zero drift warnings'
+
+$driftDirty = @(Test-RealtekDriftRecord -AdapterName 'Ethernet' -DriverDesc 'Realtek Gaming 2.5GbE Family Controller' -MatchingDeviceId 'PCI\VEN_10EC&DEV_8125' -RegistryValues @{
+    '*EEE' = '0'; 'PowerSavingMode' = '1'; 'EnableGreenEthernet' = '1'; 'GigaLite' = '1'
+} -RtfFilterEnabled $true)
+Assert ($driftDirty.Count -eq 3) 'Realtek drift detector must flag nt_rtf64, power-saving keys, and missing PnPCapabilities'
 
 # Source IPv6 ULA exclusion & public IP classification tests.
 $addrFixture = @(

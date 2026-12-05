@@ -81,13 +81,18 @@ try {
     }
 
     $health = @{}
-    $wifiBytes = @{}
     $seenMobileUp = @{}
     $wasOnFallback = $false
+    $hadWiredOutage = $false
+    $wiredRecoveredAt = [DateTime]::MinValue
     $lastEvent = ''
     $lastAlertText = ''
     $lastAlertAt = [DateTime]::MinValue
     $balloonHideAt = [DateTime]::MinValue
+    $cachedDisabledWired = @()
+    $cachedAdapterWarnings = @()
+    $lastHardwareCheckAt = [DateTime]::MinValue
+    $lastWarningKey = ''
 
     $includeHiddenNext = $true
 
@@ -95,6 +100,7 @@ try {
         $needsFastRetry = $false
         try {
             if ($watchStarted) { [EthernetFirst.NetworkWatch]::Drain() }
+            $shouldRefreshHardware = $includeHiddenNext -or (([DateTime]::UtcNow - $lastHardwareCheckAt).TotalMinutes -ge 10)
             $snapshot = Get-NetworkSnapshot -Health $health -Overrides $overrides -ProbeTargets $probeTargets -ProbeTimeoutMs 800 -IncludeHiddenMobile:$includeHiddenNext
             $includeHiddenNext = $false
             $virtualDefaultPresent = ($snapshot.VirtualMetrics.IPv4 -gt 0 -or $snapshot.VirtualMetrics.IPv6 -gt 0)
@@ -105,17 +111,27 @@ try {
             }
             $plan += @(Get-MobileQuarantinePlan -Adapters $snapshot.AllAdapters -IpInterfaces $snapshot.IpInterfaces `
                 -ExistingPlan $plan -ActiveLinks $snapshot.Links -Overrides $overrides -VirtualMetrics $snapshot.VirtualMetrics)
+            $plan += @(Get-StandbyWifiPlan -Adapters $snapshot.AllAdapters -IpInterfaces $snapshot.IpInterfaces `
+                -ExistingPlan $plan -ActiveLinks $snapshot.Links -Overrides $overrides -VirtualMetrics $snapshot.VirtualMetrics)
 
             if ($Apply -and $plan.Count) { Set-PriorityPlan $plan $backupPath }
 
-            $wifiTraffic = @()
-            foreach ($item in $snapshot.WifiTraffic) {
-                if ($wifiBytes.ContainsKey($item.Guid) -and ($item.Bytes - $wifiBytes[$item.Guid]) -gt 131072) {
-                    $wifiTraffic += $item.Name
-                }
-                $wifiBytes[$item.Guid] = $item.Bytes
-            }
+            $wifiTraffic = @($snapshot.ExternalWifiAdapters)
             $mobileTraffic = @($snapshot.ExternalMobileAdapters)
+
+            if (@($snapshot.UpWiredAdapters).Count -eq 0) {
+                if ($shouldRefreshHardware -or $cachedDisabledWired.Count -eq 0) {
+                    $cachedDisabledWired = @(Get-DisabledWiredAdapters)
+                    $lastHardwareCheckAt = [DateTime]::UtcNow
+                }
+                $cachedAdapterWarnings = @()
+            } else {
+                $cachedDisabledWired = @()
+                if ($shouldRefreshHardware) {
+                    $cachedAdapterWarnings = @(Get-WiredAdapterWarnings -WiredAdapters $snapshot.UpWiredAdapters)
+                    $lastHardwareCheckAt = [DateTime]::UtcNow
+                }
+            }
 
             $winners = @()
             $messages = @()
@@ -138,10 +154,19 @@ try {
                         $messages += $msg
                         $alertReasons += $msg
                     } elseif (@($selected | Where-Object Kind -eq 'WiFi').Count) {
-                        $currentlyOnFallback = $true
-                        $msg = if ($ru) { "$family : приоритет у Wi-Fi." } else { "$family : Wi-Fi has the preferred physical default route." }
-                        $messages += $msg
-                        $alertReasons += $msg
+                        if (-not (Test-WifiFallbackSuppressed -Family $family -SelectedLinks $selected -AllLinks $snapshot.Links -VirtualMetrics $snapshot.VirtualMetrics)) {
+                            $currentlyOnFallback = $true
+                            $wiredMissingThisFamily = ($family -eq 'IPv6') -and
+                                (@($snapshot.Links | Where-Object { $_.Kind -eq 'Wired' -and $_.Family -eq 'IPv4' -and $_.Healthy -eq $true }).Count -gt 0) -and
+                                (@($familyLinks | Where-Object Kind -eq 'Wired').Count -eq 0)
+                            if ($wiredMissingThisFamily) {
+                                $msg = if ($ru) { 'IPv6 : у Ethernet нет маршрута IPv6, используется Wi-Fi.' } else { 'IPv6 : Ethernet has no IPv6 default route; IPv6 uses Wi-Fi.' }
+                            } else {
+                                $msg = if ($ru) { "$family : приоритет у Wi-Fi." } else { "$family : Wi-Fi has the preferred physical default route." }
+                            }
+                            $messages += $msg
+                            $alertReasons += $msg
+                        }
                     }
                     if ($selected.Count -gt 1 -and @($selected | Where-Object Kind -ne 'Wired').Count) {
                         $msg = if ($ru) { "$family : одинаковые метрики, выбор физического подключения неоднозначен." } else { "$family : equal physical route metrics; selection is ambiguous." }
@@ -150,6 +175,44 @@ try {
                     }
                 }
             }
+
+            foreach ($disabledNic in $cachedDisabledWired) {
+                $nicLabel = if ($disabledNic.FriendlyName) { $disabledNic.FriendlyName } else { $disabledNic.InstanceId }
+                $msg = if ($ru) {
+                    "Проводная сетевая карта «$nicLabel» отключена или неисправна в Диспетчере устройств ($($disabledNic.Problem)). Включите её в Диспетчере устройств или через Enable-PnpDevice."
+                } else {
+                    "Wired network adapter '$nicLabel' is disabled or errored in Device Manager ($($disabledNic.Problem)). Re-enable it in Device Manager or via Enable-PnpDevice."
+                }
+                $messages += $msg
+                $alertReasons += $msg
+            }
+
+            $warningKey = (@($cachedAdapterWarnings | ForEach-Object { "$($_.Adapter):$($_.Code):$($_.Details)" }) | Sort-Object) -join '|'
+            if ($cachedAdapterWarnings.Count -gt 0) {
+                foreach ($warn in $cachedAdapterWarnings) {
+                    $wMsg = switch ($warn.Code) {
+                        'REALTEK_DRAGON_FILTER' {
+                            if ($ru) { "Внимание: на адаптере $($warn.Adapter) активен фильтр Realtek Dragon ($($warn.Details)) — возможны обрывы Ethernet." }
+                            else { "Warning: legacy Realtek Dragon filter ($($warn.Details)) is bound on $($warn.Adapter), which can cause Ethernet dropouts." }
+                        }
+                        'REALTEK_POWER_SAVING_DRIFT' {
+                            if ($ru) { "Внимание: на $($warn.Adapter) снова включено энергосбережение Realtek ($($warn.Details)) — проверьте после обновления драйвера." }
+                            else { "Warning: Realtek power-saving settings are enabled on $($warn.Adapter) ($($warn.Details)) — check after driver updates." }
+                        }
+                        'REALTEK_PNP_POWER_MGMT' {
+                            if ($ru) { "Внимание: для $($warn.Adapter) разрешено отключение питания Windows ($($warn.Details))." }
+                            else { "Warning: Windows device power management is still allowed on $($warn.Adapter) ($($warn.Details))." }
+                        }
+                        default {
+                            if ($ru) { "Предупреждение адаптера $($warn.Adapter): $($warn.Code) ($($warn.Details))." }
+                            else { "Adapter warning on $($warn.Adapter): $($warn.Code) ($($warn.Details))." }
+                        }
+                    }
+                    $messages += $wMsg
+                    if ($warningKey -ne $lastWarningKey) { $alertReasons += $wMsg }
+                }
+            }
+            $lastWarningKey = $warningKey
 
             # Detect newly connected Mobile tethering while Ethernet holds priority.
             $currentMobileGuids = @{}
@@ -180,8 +243,15 @@ try {
             }
 
             $healthyWired = @($snapshot.Links | Where-Object { $_.Kind -eq 'Wired' -and $_.Healthy -eq $true }).Count -gt 0
-            if ($healthyWired -and $wifiTraffic.Count) {
-                $msg = if ($ru) { 'При работающем Ethernet есть трафик через Wi-Fi: ' + ($wifiTraffic -join ', ') + '.' } else { 'Wi-Fi traffic observed while wired Ethernet is available: ' + ($wifiTraffic -join ', ') + '.' }
+            if (-not $healthyWired) {
+                $hadWiredOutage = $true
+            } elseif ($hadWiredOutage) {
+                $wiredRecoveredAt = [DateTime]::UtcNow
+                $hadWiredOutage = $false
+            }
+            $inWifiDrainGrace = ($wiredRecoveredAt -gt [DateTime]::MinValue) -and (([DateTime]::UtcNow - $wiredRecoveredAt).TotalSeconds -lt 45)
+            if ($healthyWired -and $wifiTraffic.Count -and -not $inWifiDrainGrace) {
+                $msg = if ($ru) { 'При работающем Ethernet есть внешние соединения через Wi-Fi: ' + ($wifiTraffic -join ', ') + '.' } else { 'External Internet connections observed on Wi-Fi while wired Ethernet is available: ' + ($wifiTraffic -join ', ') + '.' }
                 $messages += $msg
                 $alertReasons += $msg
             }
@@ -219,6 +289,8 @@ try {
                 links = $snapshot.Links
                 mobileTraffic = $mobileTraffic
                 wifiTraffic = $wifiTraffic
+                disabledWiredAdapters = $cachedDisabledWired
+                adapterWarnings = $cachedAdapterWarnings
                 virtualDefaultPresent = $virtualDefaultPresent
             }
             if (-not $readOnlyProbe) {
