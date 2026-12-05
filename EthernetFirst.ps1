@@ -23,6 +23,7 @@ New-Item -ItemType Directory -Path $StateDirectory -Force | Out-Null
 $backupPath = Join-Path $StateDirectory 'original-metrics.json'
 $powerBackupPath = Join-Path $StateDirectory 'original-adapter-power.json'
 $powerPendingPath = Join-Path $StateDirectory 'adapter-power-pending.json'
+$lastGoodWiredPath = Join-Path $StateDirectory 'last-good-wired-ipv4.json'
 if ($Restore) {
     $powerRestoreError = $null
     try { Restore-RealtekPowerSettings $powerBackupPath } catch { $powerRestoreError = $_ }
@@ -40,6 +41,7 @@ Initialize-EthernetFirstRuntime -SourcePath $probeSource -PrebuiltDllPath $prebu
 $overrides = @{}
 $notifyOnMobileConnect = $false
 $autoFixAdapterPowerSaving = $true
+$autoProtectDhcpLease = $true
 $probeTargets = @{
     IPv4 = @('77.88.55.80', '1.1.1.1', '8.8.8.8')
     IPv6 = @('2a02:6b8::feed:0ff', '2606:4700:4700::1111', '2001:4860:4860::8888')
@@ -57,6 +59,9 @@ if (Test-Path -LiteralPath $ConfigPath) {
     }
     if ($config.PSObject.Properties['autoFixAdapterPowerSaving']) {
         $autoFixAdapterPowerSaving = [bool]$config.autoFixAdapterPowerSaving
+    }
+    if ($config.PSObject.Properties['autoProtectDhcpLease']) {
+        $autoProtectDhcpLease = [bool]$config.autoProtectDhcpLease
     }
     foreach ($family in @('IPv4','IPv6')) {
         $property = $config.PSObject.Properties['probe' + $family]
@@ -106,6 +111,8 @@ try {
     $cachedAdapterWarnings = @()
     $lastHardwareCheckAt = [DateTime]::MinValue
     $lastWarningKey = ''
+    $missingWiredIpv4Counts = @{}
+    $lastDhcpRescueAt = @{}
 
     # Registry fixes take effect when the driver reloads; remember them until the next boot.
     $bootTime = [DateTime]::MinValue
@@ -142,6 +149,19 @@ try {
 
             if ($Apply -and $plan.Count) { Set-PriorityPlan $plan $backupPath }
 
+            $leaseExtendedNow = @()
+            $dhcpRescuedNow = @()
+            if ($Apply -and $autoProtectDhcpLease) {
+                Save-LastGoodWiredIPv4 -Links $snapshot.Links -Addresses $snapshot.Addresses -Routes $snapshot.Routes -StatePath $lastGoodWiredPath
+                $leasePlan = @(Get-DhcpLeaseGuardPlan -Links $snapshot.Links -Addresses $snapshot.Addresses -MinRemainingMinutes 45)
+                if ($leasePlan.Count) {
+                    $leaseExtendedNow = @(Protect-WiredDhcpLeases -GuardPlan $leasePlan -ExtendHours 4)
+                }
+                $dhcpRescuedNow = @(Repair-ExpiredWiredIPv4 -UpWiredAdapters $snapshot.UpWiredAdapters -Links $snapshot.Links `
+                    -StatePath $lastGoodWiredPath -MissingCounts $missingWiredIpv4Counts -LastRescueAt $lastDhcpRescueAt -ProbeTargetsIPv4 $probeTargets['IPv4'])
+                if ($dhcpRescuedNow.Count) { $needsFastRetry = $true }
+            }
+
             $wifiTraffic = @($snapshot.ExternalWifiAdapters)
             $mobileTraffic = @($snapshot.ExternalMobileAdapters)
 
@@ -164,22 +184,34 @@ try {
             $powerFixedNow = @()
             if ($Apply -and $autoFixAdapterPowerSaving -and
                 @($cachedAdapterWarnings | Where-Object { $_.Code -in @('REALTEK_POWER_SAVING_DRIFT', 'REALTEK_PNP_POWER_MGMT') }).Count) {
+                $anyPowerNeedsReboot = $false
                 foreach ($wiredAdapter in @($snapshot.UpWiredAdapters)) {
                     try {
-                        $fixedNames = @(Repair-RealtekPowerSaving -InterfaceGuid ([string]$wiredAdapter.InterfaceGuid) -BackupPath $powerBackupPath)
-                        if ($fixedNames.Count) { $powerFixedNow += [pscustomobject]@{ Adapter = [string]$wiredAdapter.Name; Settings = ($fixedNames -join ', ') } }
+                        $pnpId = if ($wiredAdapter.PSObject.Properties['PnPDeviceID']) { [string]$wiredAdapter.PnPDeviceID } else { '' }
+                        $fixedNames = @(Repair-RealtekPowerSaving -InterfaceGuid ([string]$wiredAdapter.InterfaceGuid) -BackupPath $powerBackupPath -PnpDeviceId $pnpId)
+                        if ($fixedNames.Count) {
+                            $needsReboot = @($fixedNames | Where-Object { $_ -ne 'WdfIdleInWorkingState' }).Count -gt 0
+                            if ($needsReboot) { $anyPowerNeedsReboot = $true }
+                            $powerFixedNow += [pscustomobject]@{
+                                Adapter = [string]$wiredAdapter.Name
+                                Settings = ($fixedNames -join ', ')
+                                NeedsReboot = $needsReboot
+                            }
+                        }
                     } catch {
                         Write-Warning "Realtek power-saving repair failed on $($wiredAdapter.Name): $($_.Exception.Message)"
                     }
                 }
                 if ($powerFixedNow.Count) {
-                    $previousSettings = if ($powerPending) { @($powerPending.fixes) } else { @() }
-                    $powerPending = [pscustomobject]@{
-                        bootTime = $bootTime.ToString('o')
-                        fixedAt = [DateTime]::UtcNow.ToString('o')
-                        fixes = @($previousSettings + $powerFixedNow)
+                    if ($anyPowerNeedsReboot) {
+                        $previousSettings = if ($powerPending) { @($powerPending.fixes) } else { @() }
+                        $powerPending = [pscustomobject]@{
+                            bootTime = $bootTime.ToString('o')
+                            fixedAt = [DateTime]::UtcNow.ToString('o')
+                            fixes = @($previousSettings + @($powerFixedNow | Where-Object NeedsReboot))
+                        }
+                        Write-AtomicJson $powerPendingPath $powerPending
                     }
-                    Write-AtomicJson $powerPendingPath $powerPending
                     $cachedAdapterWarnings = @(Get-WiredAdapterWarnings -WiredAdapters $snapshot.UpWiredAdapters)
                 }
             }
@@ -323,11 +355,37 @@ try {
                 }
             }
 
-            foreach ($fix in $powerFixedNow) {
-                $fixMsg = if ($ru) {
-                    "Энергосбережение Realtek на $($fix.Adapter) снова было включено (вероятно, после обновления драйвера) и отключено автоматически: $($fix.Settings). Сеть не перезапускалась; полностью применится после перезагрузки."
+            foreach ($ext in $leaseExtendedNow) {
+                $leaseMsg = if ($ru) {
+                    "Продлена истекающая аренда IPv4 на $($ext.Name) ($($ext.IPAddress)) без обрыва связи (защита от зависания DHCP-клиента Windows)."
                 } else {
-                    "Realtek power saving on $($fix.Adapter) was re-enabled (likely by a driver update) and has been disabled automatically: $($fix.Settings). The link was not restarted; takes full effect after reboot."
+                    "Extended expiring IPv4 lease on $($ext.Name) ($($ext.IPAddress)) in-place (protection against hung Windows DHCP client)."
+                }
+                $messages += $leaseMsg
+            }
+            foreach ($res in $dhcpRescuedNow) {
+                $resMsg = if ($ru) {
+                    "Восстановлен сброшенный IPv4-адрес на $($res.Name) ($($res.IPAddress) -> $($res.NextHop)) после сбоя DHCP-клиента Windows."
+                } else {
+                    "Restored dropped IPv4 address on $($res.Name) ($($res.IPAddress) -> $($res.NextHop)) after Windows DHCP client failure."
+                }
+                $messages += $resMsg
+                $alertReasons += $resMsg
+            }
+
+            foreach ($fix in $powerFixedNow) {
+                $fixMsg = if ($fix.NeedsReboot) {
+                    if ($ru) {
+                        "Энергосбережение Realtek на $($fix.Adapter) снова было включено (вероятно, после обновления драйвера) и отключено автоматически: $($fix.Settings). Сеть не перезапускалась; полностью применится после перезагрузки."
+                    } else {
+                        "Realtek power saving on $($fix.Adapter) was re-enabled (likely by a driver update) and has been disabled automatically: $($fix.Settings). The link was not restarted; takes full effect after reboot."
+                    }
+                } else {
+                    if ($ru) {
+                        "Отключено энергосбережение WDF на $($fix.Adapter) ($($fix.Settings)) без обрыва связи и без необходимости перезагрузки."
+                    } else {
+                        "Disabled WDF idle power-down on $($fix.Adapter) ($($fix.Settings)) live without dropping the link."
+                    }
                 }
                 $messages += $fixMsg
                 $alertReasons += $fixMsg

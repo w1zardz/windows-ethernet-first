@@ -369,6 +369,39 @@ function Get-RealtekPowerRepairPlan {
 function Find-NetClassKey {
     param([string]$InterfaceGuid, [string]$ClassRoot = $script:NetClassRoot)
     if (-not $InterfaceGuid) { return $null }
+    if ($ClassRoot.StartsWith('HKLM:\', [StringComparison]::OrdinalIgnoreCase)) {
+        $relRoot = $ClassRoot.Substring(6).TrimStart('\')
+        $baseKey = $null
+        try {
+            $baseKey = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($relRoot, $false)
+            if (-not $baseKey) { return $null }
+            foreach ($childName in @($baseKey.GetSubKeyNames() | Where-Object { $_ -match '^\d{4}$' })) {
+                $childKey = $null
+                try {
+                    $childKey = $baseKey.OpenSubKey($childName, $false)
+                    if (-not $childKey) { continue }
+                    $instId = [string]$childKey.GetValue('NetCfgInstanceId', '')
+                    if ($instId -ne $InterfaceGuid) { continue }
+                    $valNames = @($childKey.GetValueNames())
+                    $values = @{}
+                    foreach ($kw in @($script:RealtekPowerKeywords + 'PnPCapabilities')) {
+                        if ($valNames -contains $kw) { $values[$kw] = $childKey.GetValue($kw) }
+                    }
+                    return [pscustomobject]@{
+                        Path = "$ClassRoot\$childName"
+                        SubKey = $childName
+                        DriverDesc = [string]$childKey.GetValue('DriverDesc', '')
+                        MatchingDeviceId = [string]$childKey.GetValue('MatchingDeviceId', '')
+                        Values = $values
+                    }
+                } catch { }
+                finally { if ($childKey) { $childKey.Dispose() } }
+            }
+        } catch { }
+        finally { if ($baseKey) { $baseKey.Dispose() } }
+        return $null
+    }
+
     foreach ($sk in @(Get-ChildItem -LiteralPath $ClassRoot -ErrorAction SilentlyContinue | Where-Object { $_.PSChildName -match '^\d{4}$' })) {
         try {
             $props = Get-ItemProperty -LiteralPath $sk.PSPath -ErrorAction SilentlyContinue
@@ -391,6 +424,20 @@ function Find-NetClassKey {
     return $null
 }
 
+function Get-WdfIdleState {
+    param([string]$PnpDeviceId, [string]$EnumRoot = 'HKLM:\SYSTEM\CurrentControlSet\Enum')
+    if ([string]::IsNullOrWhiteSpace($PnpDeviceId)) { return $null }
+    $wdfPath = Join-Path (Join-Path $EnumRoot $PnpDeviceId) 'Device Parameters\WDF'
+    try {
+        if (-not (Test-Path -LiteralPath $wdfPath)) { return $null }
+        $props = Get-ItemProperty -LiteralPath $wdfPath -ErrorAction SilentlyContinue
+        if ($props -and $props.PSObject.Properties['IdleInWorkingState'] -and $null -ne $props.IdleInWorkingState) {
+            return [int]$props.IdleInWorkingState
+        }
+    } catch { }
+    return $null
+}
+
 # Disables Realtek 2.5GbE power saving by writing ONLY the driver's registry values.
 # Deliberately never restarts/disables the adapter or touches NDIS bindings (that can hang rt25cx21
 # and drop the live link); the driver picks the values up on its next natural reload/reboot.
@@ -399,31 +446,46 @@ function Repair-RealtekPowerSaving {
     param(
         [Parameter(Mandatory = $true)][string]$InterfaceGuid,
         [Parameter(Mandatory = $true)][string]$BackupPath,
-        [string]$ClassRoot = $script:NetClassRoot
+        [string]$ClassRoot = $script:NetClassRoot,
+        [string]$PnpDeviceId = '',
+        [string]$EnumRoot = 'HKLM:\SYSTEM\CurrentControlSet\Enum'
     )
     $info = Find-NetClassKey -InterfaceGuid $InterfaceGuid -ClassRoot $ClassRoot
     if (-not $info) { return @() }
+    $isRealtek = Test-IsRealtek25G $info.DriverDesc $info.MatchingDeviceId
+    if (-not $isRealtek) { return @() }
     $plan = @(Get-RealtekPowerRepairPlan -DriverDesc $info.DriverDesc -MatchingDeviceId $info.MatchingDeviceId -RegistryValues $info.Values)
-    if (-not $plan.Count) { return @() }
+    $wdfIdle = Get-WdfIdleState -PnpDeviceId $PnpDeviceId -EnumRoot $EnumRoot
+    $needWdfFix = ($wdfIdle -eq 1)
+    if (-not $plan.Count -and -not $needWdfFix) { return @() }
 
-    $key = Get-Item -LiteralPath $info.Path -ErrorAction Stop
     $backup = @()
     if (Test-Path -LiteralPath $BackupPath) { $backup = @(Read-JsonArray $BackupPath) }
     $backupChanged = $false
     $items = @()
-    foreach ($item in $plan) {
-        $kind = if ($item.Existed) { [string]$key.GetValueKind($item.Name) } elseif ($item.Name -eq 'PnPCapabilities') { 'DWord' } else { 'String' }
-        if ($kind -notin @('String', 'DWord')) { continue }
-        $items += [pscustomobject]@{ Name = $item.Name; Value = $item.Value; Kind = $kind }
-        if (-not @($backup | Where-Object { $_.Guid -eq $InterfaceGuid -and $_.Name -eq $item.Name }).Count) {
-            $backup += [pscustomobject]@{
-                Guid = $InterfaceGuid; Name = $item.Name; Existed = [bool]$item.Existed
-                Original = $item.Original; Kind = $kind; DriverDesc = $info.DriverDesc
+    if ($plan.Count) {
+        $key = Get-Item -LiteralPath $info.Path -ErrorAction Stop
+        foreach ($item in $plan) {
+            $kind = if ($item.Existed) { [string]$key.GetValueKind($item.Name) } elseif ($item.Name -eq 'PnPCapabilities') { 'DWord' } else { 'String' }
+            if ($kind -notin @('String', 'DWord')) { continue }
+            $items += [pscustomobject]@{ Name = $item.Name; Value = $item.Value; Kind = $kind }
+            if (-not @($backup | Where-Object { $_.Guid -eq $InterfaceGuid -and $_.Name -eq $item.Name }).Count) {
+                $backup += [pscustomobject]@{
+                    Guid = $InterfaceGuid; Name = $item.Name; Existed = [bool]$item.Existed
+                    Original = $item.Original; Kind = $kind; DriverDesc = $info.DriverDesc
+                }
+                $backupChanged = $true
             }
-            $backupChanged = $true
         }
+        $key.Close()
     }
-    $key.Close()
+    if ($needWdfFix -and -not @($backup | Where-Object { $_.Guid -eq $InterfaceGuid -and $_.Name -eq 'WdfIdleInWorkingState' }).Count) {
+        $backup += [pscustomobject]@{
+            Guid = $InterfaceGuid; Name = 'WdfIdleInWorkingState'; Existed = $true
+            Original = '1'; Kind = 'WdfIdle'; PnpDeviceId = $PnpDeviceId; DriverDesc = $info.DriverDesc
+        }
+        $backupChanged = $true
+    }
     if ($backupChanged) { Write-AtomicJson $BackupPath @($backup) }
 
     $applied = @()
@@ -434,14 +496,55 @@ function Repair-RealtekPowerSaving {
         if ([string]$readBack -ne [string]$value) { throw "Registry read-back mismatch for $($it.Name)" }
         $applied += $it.Name
     }
+    if ($needWdfFix) {
+        $wdfApplied = $false
+        if ($EnumRoot -eq 'HKLM:\SYSTEM\CurrentControlSet\Enum') {
+            try {
+                $escapedPrefix = $PnpDeviceId + '*'
+                $wmiList = @(Get-CimInstance -Namespace root\wmi -ClassName MSPower_DeviceEnable -ErrorAction Stop | Where-Object { $_.InstanceName -like $escapedPrefix })
+                foreach ($inst in $wmiList) {
+                    Set-CimInstance -InputObject $inst -Property @{ Enable = $false } -ErrorAction Stop
+                }
+                if ((Get-WdfIdleState -PnpDeviceId $PnpDeviceId -EnumRoot $EnumRoot) -eq 0) { $wdfApplied = $true }
+            } catch { }
+        }
+        if (-not $wdfApplied) {
+            $wdfPath = Join-Path (Join-Path $EnumRoot $PnpDeviceId) 'Device Parameters\WDF'
+            Set-ItemProperty -LiteralPath $wdfPath -Name 'IdleInWorkingState' -Value 0 -Type DWord -ErrorAction Stop
+        }
+        $applied += 'WdfIdleInWorkingState'
+    }
     return @($applied)
 }
 
 function Restore-RealtekPowerSettings {
-    param([string]$BackupPath, [string]$ClassRoot = $script:NetClassRoot)
+    param([string]$BackupPath, [string]$ClassRoot = $script:NetClassRoot, [string]$EnumRoot = 'HKLM:\SYSTEM\CurrentControlSet\Enum')
     if (-not (Test-Path -LiteralPath $BackupPath)) { return }
     $remaining = @()
     foreach ($saved in @(Read-JsonArray $BackupPath)) {
+        if ([string]$saved.Kind -eq 'WdfIdle') {
+            try {
+                $pnpId = [string]$saved.PnpDeviceId
+                $origBool = ([string]$saved.Original -eq '1')
+                $restoredWmi = $false
+                if ($EnumRoot -eq 'HKLM:\SYSTEM\CurrentControlSet\Enum' -and $pnpId) {
+                    try {
+                        $wmiList = @(Get-CimInstance -Namespace root\wmi -ClassName MSPower_DeviceEnable -ErrorAction Stop | Where-Object { $_.InstanceName -like "$pnpId*" })
+                        if ($wmiList.Count -gt 0) {
+                            foreach ($inst in $wmiList) { Set-CimInstance -InputObject $inst -Property @{ Enable = $origBool } -ErrorAction Stop }
+                            $restoredWmi = $true
+                        }
+                    } catch { }
+                }
+                if (-not $restoredWmi -and $pnpId) {
+                    $wdfPath = Join-Path (Join-Path $EnumRoot $pnpId) 'Device Parameters\WDF'
+                    if (Test-Path -LiteralPath $wdfPath) {
+                        Set-ItemProperty -LiteralPath $wdfPath -Name 'IdleInWorkingState' -Value ([int]$saved.Original) -Type DWord -ErrorAction Stop
+                    }
+                }
+            } catch { $remaining += $saved; Write-Warning $_.Exception.Message }
+            continue
+        }
         $info = Find-NetClassKey -InterfaceGuid ([string]$saved.Guid) -ClassRoot $ClassRoot
         if (-not $info) { $remaining += $saved; continue }
         try {
@@ -463,7 +566,8 @@ function Test-RealtekDriftRecord {
         [string]$DriverDesc,
         [string]$MatchingDeviceId,
         [hashtable]$RegistryValues,
-        [bool]$RtfFilterEnabled = $false
+        [bool]$RtfFilterEnabled = $false,
+        $WdfIdleInWorkingState = $null
     )
     $warnings = @()
     if ($RtfFilterEnabled) {
@@ -488,14 +592,21 @@ function Test-RealtekDriftRecord {
             Details = ($enabledPowerKeys -join ', ')
         }
     }
+    $pnpDetails = @()
     $pnpRaw = if ($RegistryValues.ContainsKey('PnPCapabilities')) { $RegistryValues['PnPCapabilities'] } else { $null }
     $pnpInt = 0
     $hasPnp = ($null -ne $pnpRaw) -and ([int]::TryParse([string]$pnpRaw, [ref]$pnpInt))
     if (-not $hasPnp -or (($pnpInt -band 0x18) -ne 0x18)) {
+        $pnpDetails += 'PnPCapabilities'
+    }
+    if ($null -ne $WdfIdleInWorkingState -and [int]$WdfIdleInWorkingState -eq 1) {
+        $pnpDetails += 'WdfIdleInWorkingState'
+    }
+    if ($pnpDetails.Count -gt 0) {
         $warnings += [pscustomobject]@{
             Adapter = $AdapterName
             Code = 'REALTEK_PNP_POWER_MGMT'
-            Details = 'PnPCapabilities'
+            Details = ($pnpDetails -join ', ')
         }
     }
     return @($warnings)
@@ -508,21 +619,206 @@ function Get-WiredAdapterWarnings {
     foreach ($adapter in $WiredAdapters) {
         $guid = [string]$adapter.InterfaceGuid
         $name = [string]$adapter.Name
+        $pnpId = if ($adapter.PSObject.Properties['PnPDeviceID']) { [string]$adapter.PnPDeviceID } else { '' }
         $rtfEnabled = $false
         try {
-            $binding = Get-NetAdapterBinding -Name $name -ComponentID 'nt_rtf64' -ErrorAction SilentlyContinue
-            if ($binding -and $binding.Enabled) { $rtfEnabled = $true }
+            $bindings = @(Get-NetAdapterBinding -Name $name -ErrorAction SilentlyContinue | Where-Object { $_.ComponentID -eq 'nt_rtf64' -and $_.Enabled })
+            if ($bindings.Count -gt 0) { $rtfEnabled = $true }
         } catch { }
 
         $info = Find-NetClassKey -InterfaceGuid $guid
+        $wdfIdle = Get-WdfIdleState -PnpDeviceId $pnpId
         if ($info) {
             $desc = if ($info.DriverDesc) { $info.DriverDesc } else { [string]$adapter.InterfaceDescription }
-            $warnings += @(Test-RealtekDriftRecord -AdapterName $name -DriverDesc $desc -MatchingDeviceId $info.MatchingDeviceId -RegistryValues $info.Values -RtfFilterEnabled $rtfEnabled)
+            $warnings += @(Test-RealtekDriftRecord -AdapterName $name -DriverDesc $desc -MatchingDeviceId $info.MatchingDeviceId -RegistryValues $info.Values -RtfFilterEnabled $rtfEnabled -WdfIdleInWorkingState $wdfIdle)
         } elseif ($rtfEnabled) {
             $warnings += @(Test-RealtekDriftRecord -AdapterName $name -DriverDesc '' -MatchingDeviceId '' -RegistryValues @{} -RtfFilterEnabled $true)
         }
     }
     return @($warnings)
+}
+
+function Get-DhcpLeaseGuardPlan {
+    param(
+        [object[]]$Links,
+        [object[]]$Addresses,
+        [int]$MinRemainingMinutes = 45
+    )
+    if (-not $Links -or -not $Addresses) { return @() }
+    $plan = @()
+    foreach ($link in @($Links | Where-Object { $_.Kind -eq 'Wired' -and $_.Family -eq 'IPv4' -and $_.Healthy -eq $true })) {
+        $candidates = @($Addresses | Where-Object {
+            [int]$_.InterfaceIndex -eq [int]$link.Index -and
+            [string]$_.AddressFamily -eq 'IPv4' -and
+            $null -ne $_.ValidLifetime -and
+            ([string]$_.PrefixOrigin -eq 'Dhcp' -or ([TimeSpan]$_.ValidLifetime).TotalDays -lt 365) -and
+            [string]$_.IPAddress -notmatch '^(127\.|169\.254\.|0\.)'
+        })
+        foreach ($addr in $candidates) {
+            $remMin = ([TimeSpan]$addr.ValidLifetime).TotalMinutes
+            if ($remMin -gt 0 -and $remMin -lt $MinRemainingMinutes) {
+                $plan += [pscustomobject]@{
+                    Guid = [string]$link.Guid
+                    Index = [int]$link.Index
+                    Name = [string]$link.Name
+                    IPAddress = [string]$addr.IPAddress
+                    RemainingMinutes = [int][Math]::Floor($remMin)
+                }
+            }
+        }
+    }
+    return @($plan)
+}
+
+function Protect-WiredDhcpLeases {
+    param([object[]]$GuardPlan, [int]$ExtendHours = 4)
+    if (-not $GuardPlan -or -not $GuardPlan.Count) { return @() }
+    $extended = @()
+    $span = [TimeSpan]::FromHours($ExtendHours)
+    foreach ($item in $GuardPlan) {
+        try {
+            Set-NetIPAddress -InterfaceIndex $item.Index -IPAddress $item.IPAddress -ValidLifetime $span -PreferredLifetime $span -ErrorAction Stop
+            $extended += $item
+        } catch {
+            Write-Warning "DHCP lease guard failed on $($item.Name) ($($item.IPAddress)): $($_.Exception.Message)"
+        }
+    }
+    return @($extended)
+}
+
+function Save-LastGoodWiredIPv4 {
+    param(
+        [object[]]$Links,
+        [object[]]$Addresses,
+        [object[]]$Routes,
+        [string]$StatePath
+    )
+    if (-not $Links -or -not $Addresses -or -not $Routes -or -not $StatePath) { return }
+    $healthyV4 = @($Links | Where-Object { $_.Kind -eq 'Wired' -and $_.Family -eq 'IPv4' -and $_.Healthy -eq $true })
+    if (-not $healthyV4.Count) { return }
+
+    $existing = @{}
+    if (Test-Path -LiteralPath $StatePath) {
+        try {
+            foreach ($item in @(Read-JsonArray $StatePath)) {
+                if ($item -and $item.PSObject.Properties['Guid']) { $existing[[string]$item.Guid] = $item }
+            }
+        } catch { }
+    }
+
+    $changed = $false
+    foreach ($link in $healthyV4) {
+        $addr = @($Addresses | Where-Object {
+            [int]$_.InterfaceIndex -eq [int]$link.Index -and [string]$_.AddressFamily -eq 'IPv4' -and
+            [string]$_.IPAddress -notmatch '^(127\.|169\.254\.|0\.)' -and -not $_.SkipAsSource
+        } | Select-Object -First 1)
+        $defRoute = @($Routes | Where-Object {
+            [int]$_.InterfaceIndex -eq [int]$link.Index -and [string]$_.AddressFamily -eq 'IPv4' -and
+            [string]$_.NextHop -notmatch '^(0\.0\.0\.0|127\.|169\.254\.)'
+        } | Sort-Object RouteMetric | Select-Object -First 1)
+        if (-not $addr.Count -or -not $defRoute.Count) { continue }
+        $prefixLen = [int]$addr[0].PrefixLength
+        if ($prefixLen -lt 8 -or $prefixLen -gt 30) { continue }
+
+        $ipStr = [string]$addr[0].IPAddress
+        $gwStr = [string]$defRoute[0].NextHop
+        $guid = [string]$link.Guid
+        $prev = if ($existing.ContainsKey($guid)) { $existing[$guid] } else { $null }
+        if (-not $prev -or [string]$prev.IPAddress -ne $ipStr -or [int]$prev.PrefixLength -ne $prefixLen -or [string]$prev.NextHop -ne $gwStr) {
+            $existing[$guid] = [pscustomobject]@{
+                Guid = $guid
+                Name = [string]$link.Name
+                IPAddress = $ipStr
+                PrefixLength = $prefixLen
+                NextHop = $gwStr
+            }
+            $changed = $true
+        }
+    }
+
+    if ($changed) {
+        Write-AtomicJson $StatePath @($existing.Values)
+    }
+}
+
+function Repair-ExpiredWiredIPv4 {
+    param(
+        [object[]]$UpWiredAdapters,
+        [object[]]$Links,
+        [string]$StatePath,
+        [hashtable]$MissingCounts,
+        [hashtable]$LastRescueAt,
+        [string[]]$ProbeTargetsIPv4 = @('77.88.55.80', '1.1.1.1', '8.8.8.8'),
+        [scriptblock]$ProbeRunner = $null
+    )
+    if (-not $UpWiredAdapters -or -not (Test-Path -LiteralPath $StatePath)) { return @() }
+    $savedByGuid = @{}
+    try {
+        foreach ($entry in @(Read-JsonArray $StatePath)) {
+            if ($entry -and $entry.PSObject.Properties['Guid']) { $savedByGuid[[string]$entry.Guid] = $entry }
+        }
+    } catch { return @() }
+    if (-not $savedByGuid.Count) { return @() }
+
+    $activeWiredV4Guids = @{}
+    foreach ($l in @($Links | Where-Object { $_.Kind -eq 'Wired' -and $_.Family -eq 'IPv4' })) {
+        $activeWiredV4Guids[[string]$l.Guid] = $true
+    }
+
+    foreach ($k in @($MissingCounts.Keys)) {
+        if ($activeWiredV4Guids.ContainsKey($k)) { $MissingCounts.Remove($k) }
+    }
+
+    $rescued = @()
+    foreach ($adapter in $UpWiredAdapters) {
+        $guid = [string]$adapter.InterfaceGuid
+        if ($activeWiredV4Guids.ContainsKey($guid)) { continue }
+        if (-not $savedByGuid.ContainsKey($guid)) { continue }
+        $mediaState = if ($adapter.PSObject.Properties['MediaConnectionState']) { [string]$adapter.MediaConnectionState } else { 'Connected' }
+        if ($mediaState -and $mediaState -ne 'Connected') { continue }
+
+        $count = if ($MissingCounts.ContainsKey($guid)) { [int]$MissingCounts[$guid] + 1 } else { 1 }
+        $MissingCounts[$guid] = $count
+        # Wait at least 2 checks so normal boot/plug-in DHCP always gets first chance.
+        if ($count -lt 2) { continue }
+        if ($LastRescueAt.ContainsKey($guid) -and (([DateTime]::UtcNow - [DateTime]$LastRescueAt[$guid]).TotalSeconds -lt 120)) { continue }
+
+        $LastRescueAt[$guid] = [DateTime]::UtcNow
+        $saved = $savedByGuid[$guid]
+        $idx = [int]$adapter.ifIndex
+        $span = [TimeSpan]::FromHours(4)
+        $addedIp = $false
+        $addedRoute = $false
+        try {
+            New-NetIPAddress -InterfaceIndex $idx -IPAddress $saved.IPAddress -PrefixLength ([byte]$saved.PrefixLength) -ValidLifetime $span -PreferredLifetime $span -PolicyStore ActiveStore -ErrorAction Stop | Out-Null
+            $addedIp = $true
+            $existingDefault = @(Get-NetRoute -InterfaceIndex $idx -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue)
+            if (-not $existingDefault.Count) {
+                New-NetRoute -InterfaceIndex $idx -DestinationPrefix '0.0.0.0/0' -NextHop $saved.NextHop -RouteMetric 15 -PolicyStore ActiveStore -ErrorAction Stop | Out-Null
+                $addedRoute = $true
+            }
+            $probe = if ($ProbeRunner) {
+                & $ProbeRunner $idx ([string]$saved.IPAddress) $ProbeTargetsIPv4 ([string]$saved.NextHop)
+            } else {
+                [EthernetFirst.Probe]::Check($idx, [string]$saved.IPAddress, $ProbeTargetsIPv4, 1200)
+            }
+            $gwOk = ($probe -eq 1) -or (($probe -eq -1) -and (Test-Connection -ComputerName $saved.NextHop -Count 1 -Quiet -ErrorAction SilentlyContinue))
+            if ($gwOk) {
+                $MissingCounts.Remove($guid)
+                $rescued += [pscustomobject]@{
+                    Guid = $guid; Name = [string]$adapter.Name
+                    IPAddress = [string]$saved.IPAddress; NextHop = [string]$saved.NextHop
+                }
+            } else {
+                if ($addedRoute) { Remove-NetRoute -InterfaceIndex $idx -DestinationPrefix '0.0.0.0/0' -NextHop $saved.NextHop -PolicyStore ActiveStore -Confirm:$false -ErrorAction SilentlyContinue }
+                if ($addedIp) { Remove-NetIPAddress -InterfaceIndex $idx -IPAddress $saved.IPAddress -PolicyStore ActiveStore -Confirm:$false -ErrorAction SilentlyContinue }
+            }
+        } catch {
+            if ($addedRoute) { Remove-NetRoute -InterfaceIndex $idx -DestinationPrefix '0.0.0.0/0' -NextHop $saved.NextHop -PolicyStore ActiveStore -Confirm:$false -ErrorAction SilentlyContinue }
+            if ($addedIp) { Remove-NetIPAddress -InterfaceIndex $idx -IPAddress $saved.IPAddress -PolicyStore ActiveStore -Confirm:$false -ErrorAction SilentlyContinue }
+        }
+    }
+    return @($rescued)
 }
 
 function Update-Health {
@@ -709,6 +1005,8 @@ function Get-NetworkSnapshot {
         AllAdapters = $allAdapters
         UpWiredAdapters = $upWiredAdapters
         IpInterfaces = $ipInterfaces
+        Addresses = $addresses
+        Routes = $routes
     }
 }
 

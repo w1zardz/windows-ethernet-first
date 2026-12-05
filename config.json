@@ -1,5 +1,6 @@
 {
   "adapterOverrides": {},
   "notifyOnMobileConnect": false,
-  "autoFixAdapterPowerSaving": true
+  "autoFixAdapterPowerSaving": true,
+  "autoProtectDhcpLease": true
 }
